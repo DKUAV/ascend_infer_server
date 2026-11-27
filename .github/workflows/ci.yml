@@ -62,7 +62,7 @@ jobs:
             --mount "type=bind,source=$config_dir,target=/etc/inference-server,readonly" \
             inference-gateway:ci
           trap 'docker logs inference-gateway-ci; docker rm -f inference-gateway-ci' EXIT
-          curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 \
+          curl --fail --silent --show-error --max-time 3 --retry 15 --retry-all-errors --retry-delay 1 \
             http://127.0.0.1:18000/healthz
           test "$(curl --fail --silent --show-error http://127.0.0.1:18000/v1/models)" = '{"data":[]}'
       - name: Publish tested image to GHCR
