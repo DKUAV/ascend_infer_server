@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.31"
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run --locked ruff format --check
+      - run: uv run --locked ruff check
+      - run: uv run --locked ty check
+      - run: uv run --locked pytest -q
+
+  image:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.31"
+          python-version: "3.12"
+      - name: Build Linux ARM64 gateway image
+        run: |
+          set -euo pipefail
+          uv build --wheel
+          docker build --file deploy/Dockerfile.api --tag inference-gateway:ci \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" .
+      - name: Smoke test the built image
+        run: |
+          set -euo pipefail
+          config_dir="$(mktemp -d)"
+          chmod 755 "$config_dir"
+          printf '%s\n' 'workers: {}' > "$config_dir/service.yaml"
+          printf '%s\n' '{}' > "$config_dir/models.yaml"
+          printf '%s\n' '{}' > "$config_dir/placement.yaml"
+          docker run --detach --name inference-gateway-ci \
+            --publish 127.0.0.1:18000:8000 \
+            --mount "type=bind,source=$config_dir,target=/etc/inference-server,readonly" \
+            inference-gateway:ci
+          trap 'docker logs inference-gateway-ci; docker rm -f inference-gateway-ci' EXIT
+          curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:18000/healthz
+          test "$(curl --fail --silent --show-error http://127.0.0.1:18000/v1/models)" = '{"data":[]}'
+      - name: Publish tested image to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag inference-gateway:ci "$image:sha-$GITHUB_SHA"
+          docker tag inference-gateway:ci "$image:main"
+          docker push "$image:sha-$GITHUB_SHA"
+          docker push "$image:main"
