@@ -1,0 +1,174 @@
+"""Test worker residency and failure handling without an Ascend device."""
+
+from pathlib import Path
+from time import sleep
+
+import pytest
+from fastapi.testclient import TestClient
+
+from inference_server.worker.app import create_worker_app
+from inference_server.worker.contracts import (
+    ModelArtifact,
+    Prediction,
+    WorkerConfig,
+    WorkerError,
+)
+from inference_server.worker.device import DeviceWorker
+
+
+class FakeBackend:
+    """Simulate memory pressure and track model allocations."""
+
+    def __init__(self) -> None:
+        """Initialize a device with 100 bytes of capacity."""
+        self.used = 0
+        self.loads: list[str] = []
+
+    def load(self, artifact: ModelArtifact) -> "FakeModel":
+        """Allocate one fake model and account for its resident bytes."""
+        self.loads.append(artifact.artifact.name)
+        self.used += artifact.load_bytes
+        return FakeModel(self, artifact.load_bytes)
+
+    def free_bytes(self) -> int:
+        """Report the unallocated capacity of the fake device."""
+        return 100 - self.used
+
+    def reclaim_cache(self) -> None:
+        """The fake allocator releases memory immediately."""
+
+    def close(self) -> None:
+        """Verify that the worker released every loaded model."""
+        assert self.used == 0
+
+
+class FakeModel:
+    """Return native image bytes or simulate an inference error."""
+
+    def __init__(self, backend: FakeBackend, size: int) -> None:
+        """Track the owning backend and allocation size."""
+        self.backend = backend
+        self.size = size
+
+    def predict(self, image: bytes) -> Prediction:
+        """Echo the payload unless a test injects an execution error."""
+        if image == b"fail":
+            raise RuntimeError("device failure for this model")
+        if image == b"slow":
+            sleep(0.1)
+        return Prediction(image, "application/octet-stream")
+
+    def close(self) -> None:
+        """Return the allocation to the simulated device."""
+        self.backend.used -= self.size
+
+
+@pytest.fixture
+def worker_config(tmp_path: Path) -> WorkerConfig:
+    """Configure two models competing for device memory."""
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(b"warmup")
+    return WorkerConfig(
+        runtime="om",
+        headroom_bytes=10,
+        models={
+            name: ModelArtifact(
+                version="1",
+                artifact=Path(name),
+                sample=sample,
+                adapter="unused:fake",
+                load_bytes=50,
+            )
+            for name in ("a", "b")
+        },
+    )
+
+
+def test_on_demand_evicts_idle_models(worker_config: WorkerConfig) -> None:
+    """Warm each model once and evict it only when the next load needs space."""
+    backend = FakeBackend()
+    with TestClient(create_worker_app(worker_config, lambda: backend)) as client:
+        for name in ("a", "b"):
+            prefix = f"/internal/models/{name}/versions/1"
+            result = client.put(f"{prefix}/residency", json={"residency": "on_demand"})
+            assert result.status_code == 200
+            for image in (b"first", b"second"):
+                response = client.post(f"{prefix}/infer", content=image)
+                assert response.status_code == 200
+                assert response.content == image
+        states = client.get("/internal/state").json()["models"]
+        assert [state["availability"] for state in states] == ["cold", "ready"]
+    assert backend.loads == ["a", "b"]
+
+
+def test_memory_pressure_preserves_resident_model(worker_config: WorkerConfig) -> None:
+    """Reject a new load when an existing model is pinned."""
+    backend = FakeBackend()
+    with TestClient(create_worker_app(worker_config, lambda: backend)) as client:
+        for name, status in (("a", 200), ("b", 503)):
+            result = client.put(
+                f"/internal/models/{name}/versions/1/residency",
+                json={"residency": "resident"},
+            )
+            assert result.status_code == status
+        states = client.get("/internal/state").json()["models"]
+        assert [state["availability"] for state in states] == ["ready", "unavailable"]
+        assert client.get("/healthz").status_code == 200
+
+
+def test_model_failure_is_isolated(worker_config: WorkerConfig) -> None:
+    """Quarantine a failed release and continue serving the other model."""
+    worker_config.max_reloads = 0
+    backend = FakeBackend()
+    with TestClient(create_worker_app(worker_config, lambda: backend)) as client:
+        a = "/internal/models/a/versions/1"
+        b = "/internal/models/b/versions/1"
+        assert client.put(f"{a}/residency", json={"residency": "resident"}).is_success
+        assert client.put(f"{b}/residency", json={"residency": "on_demand"}).is_success
+        assert client.post(f"{a}/infer", content=b"fail").status_code == 503
+        assert client.post(f"{a}/infer", content=b"another request").status_code == 503
+        assert client.post(f"{b}/infer", content=b"normal").content == b"normal"
+        assert client.get("/healthz").is_success
+
+
+def test_pending_inference_blocks_unload(worker_config: WorkerConfig) -> None:
+    """Protect models that have already accepted an inference request."""
+    worker = DeviceWorker(worker_config, FakeBackend)
+    try:
+        worker.set_residency("a", "1", "resident")
+        worker.admit("a")
+        with pytest.raises(WorkerError, match="pending"):
+            worker.set_residency("a", "1", "disabled")
+        worker.finish("a")
+        worker.set_residency("a", "1", "disabled")
+        assert worker.state()["free_bytes"] == 100
+    finally:
+        worker.close()
+
+
+def test_startup_and_worker_deadline(worker_config: WorkerConfig) -> None:
+    """Warm the manifest's resident model and enforce a short inference deadline."""
+    worker_config.models["a"].residency = "resident"
+    with TestClient(create_worker_app(worker_config, FakeBackend)) as client:
+        response = client.post(
+            "/internal/models/a/versions/1/infer",
+            content=b"slow",
+            headers={"X-Inference-Timeout-Ms": "15"},
+        )
+    assert response.status_code == 504
+
+
+def test_rejects_residency_without_workspace(worker_config: WorkerConfig) -> None:
+    """Reject a model before publishing readiness if its workspace cannot fit."""
+    worker_config.models["a"].workspace_bytes = 45
+    backend = FakeBackend()
+    with TestClient(create_worker_app(worker_config, lambda: backend)) as client:
+        response = client.put(
+            "/internal/models/a/versions/1/residency", json={"residency": "resident"}
+        )
+        assert response.status_code == 503
+        assert (
+            client.get("/internal/state").json()["models"][0]["availability"]
+            == "unavailable"
+        )
+    assert backend.loads == []

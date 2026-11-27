@@ -161,7 +161,12 @@ def create_app(
         try:
             async with asyncio.timeout(timeout):
                 upstream = await client.post(
-                    endpoint, content=image, headers={"Content-Type": content_type}
+                    endpoint,
+                    content=image,
+                    headers={
+                        "Content-Type": content_type,
+                        "X-Inference-Timeout-Ms": str(max(1, round(timeout * 1000))),
+                    },
                 )
         except (TimeoutError, httpx.TimeoutException) as error:
             raise HTTPException(
