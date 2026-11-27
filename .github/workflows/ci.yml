@@ -115,6 +115,8 @@ jobs:
           docker build --file deploy/Dockerfile.worker --tag inference-worker:ci \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" .
           docker run --rm inference-worker:ci inference-worker --help
+          docker run --rm inference-worker:ci python3 -c 'import acl'
+          docker run --rm inference-worker:ci python3 -c 'import torch_npu'
       - name: Publish the Worker image to GHCR
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:

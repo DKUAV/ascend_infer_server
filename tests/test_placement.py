@@ -15,6 +15,7 @@ from inference_server.api.config import (
     ServiceConfig,
     WorkerCapacity,
 )
+from inference_server.placement import controller as controller_module
 from inference_server.placement.controller import Controller
 from inference_server.placement.planner import (
     Change,
@@ -149,6 +150,7 @@ class Cluster:
         """Start with two workers eligible for the same version."""
         self.residency = {"left": "disabled", "right": "disabled"}
         self.fail_right = False
+        self.controls: list[tuple[str, str]] = []
 
     def http(self, request: httpx.Request) -> httpx.Response:
         """Report or change one worker's readiness."""
@@ -157,6 +159,7 @@ class Cluster:
             import json
 
             policy = json.loads(request.content)["residency"]
+            self.controls.append((worker, policy))
             if self.fail_right and worker == "right" and policy == "resident":
                 return httpx.Response(503)
             self.residency[worker] = policy
@@ -279,5 +282,83 @@ def test_failed_commit_rolls_back_target(
                 )
             assert controller.acquire("a") == ("a", "1", "left")
             assert cluster.residency["right"] == "disabled"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failed_target", [False, True])
+def test_best_startup_reconciles_or_falls_back(
+    config: GatewayConfig, failed_target: bool
+) -> None:
+    """Restore a verified plan when its model can warm on the target."""
+
+    async def scenario() -> None:
+        """Start twice with the same database and a fresh worker inventory."""
+        cluster = Cluster()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(cluster.http)
+        ) as client:
+            original = Controller(config, client)
+            await original.start()
+            await original.apply(
+                Change("a", Placement(version="1", worker="right"), "test move")
+            )
+            original.store.evaluate(original.revision, "verified traffic", (0, 0.5, 0))
+            await original.apply(
+                Change(
+                    "a", Placement(version="1", worker="left"), "latest unverified plan"
+                )
+            )
+            cluster.residency = {"left": "disabled", "right": "disabled"}
+            cluster.fail_right = failed_target
+            cluster.controls.clear()
+            config.service.startup_plan = "best"
+
+            restored = Controller(config, client)
+            await restored.start()
+            assert ("right", "resident") in cluster.controls
+            assert restored.acquire("a") == (
+                "a",
+                "1",
+                "left" if failed_target else "right",
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_periodic_scheduler_applies_only_enabled_sustained_changes(
+    config: GatewayConfig, enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate enough sustained queue pressure to add a real route replica."""
+    config.service.auto_schedule = enabled
+
+    async def scenario() -> None:
+        """Feed two measured high-traffic windows into the controller."""
+        cluster = Cluster()
+        timestamp = 100.0
+        monkeypatch.setattr(controller_module, "monotonic", lambda: timestamp)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(cluster.http)
+        ) as client:
+            controller = Controller(config, client)
+            await controller.start()
+            revision = controller.revision
+            for window in range(2):
+                timestamp += 1
+                for _ in range(16):
+                    controller.observe("a", 0.95, True, 1024, queued=0.2)
+                await controller.evaluate()
+                if window == 0:
+                    assert controller.revision == revision
+                    assert not controller.plan["a"].replicas
+            assert controller.plan["a"].replicas == (("right",) if enabled else ())
+            assert (controller.revision > revision) is enabled
+            assert controller.store.latest(controller.deployment) == controller.plan
+            if enabled:
+                assert [controller.acquire("a"), controller.acquire("a")] == [
+                    ("a", "1", "left"),
+                    ("a", "1", "right"),
+                ]
 
     asyncio.run(scenario())
