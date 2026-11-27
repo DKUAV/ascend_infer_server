@@ -2,7 +2,8 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from time import monotonic
 from typing import Literal, cast
 
 import httpx
@@ -10,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ValidationError
 
 from inference_server.api.config import GatewayConfig
+from inference_server.placement.controller import Controller
 
 type Availability = Literal["ready", "cold", "unavailable"]
 
@@ -50,7 +52,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(
         _app: FastAPI,
-    ) -> AsyncGenerator[dict[str, httpx.AsyncClient], None]:
+    ) -> AsyncGenerator[dict[str, object], None]:
         """Manage the shared worker client for one application lifetime.
 
         Parameters
@@ -60,13 +62,26 @@ def create_app(
 
         Yields
         ------
-        dict[str, httpx.AsyncClient]
-            Request state containing the worker client.
+        dict[str, object]
+            Request state containing the worker client and placement controller.
         """
         async with httpx.AsyncClient(
             timeout=timeout, transport=transport, trust_env=False
         ) as client:
-            yield {"worker_client": client}
+            controller = (
+                Controller(config, client) if config.service.worker_inventory else None
+            )
+            if controller is None:
+                yield {"worker_client": client, "controller": None}
+            else:
+                await controller.start()
+                task = asyncio.create_task(controller.run())
+                try:
+                    yield {"worker_client": client, "controller": controller}
+                finally:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
     app = FastAPI(title="Ascend Inference Server", lifespan=lifespan)
 
@@ -96,6 +111,19 @@ def create_app(
             Catalog of public model IDs, versions, tasks, and availability.
         """
         client = cast(httpx.AsyncClient, request.state.worker_client)
+        controller = cast(Controller | None, request.state.controller)
+        if controller is not None:
+            return {
+                "data": [
+                    {
+                        "id": name,
+                        "version": release.version,
+                        "task": release.task,
+                        "availability": controller.availability(name),
+                    }
+                    for name, release in sorted(config.models.items())
+                ]
+            }
         workers = sorted(
             {assignment.worker for assignment in config.placement.values()}
         )
@@ -141,6 +169,7 @@ def create_app(
         HTTPException
             The request is invalid or the worker connection fails.
         """
+        started = monotonic()
         assignment = config.placement.get(model_id)
         if assignment is None:
             raise HTTPException(status_code=404, detail="Unknown model")
@@ -154,19 +183,45 @@ def create_app(
             raise HTTPException(status_code=400, detail="Image body is empty")
 
         client = cast(httpx.AsyncClient, request.state.worker_client)
-        worker = str(config.service.workers[assignment.worker]).rstrip("/")
-        endpoint = (
-            f"{worker}/internal/models/{model_id}/versions/{assignment.version}/infer"
+        controller = cast(Controller | None, request.state.controller)
+        revision = controller.revision if controller is not None else None
+        key = (model_id, assignment.version, assignment.worker)
+        if controller is not None:
+            admitted = controller.acquire(model_id)
+            if admitted is None:
+                controller.observe(model_id, monotonic() - started, False, len(image))
+                raise HTTPException(
+                    status_code=503, detail="No model instance is ready"
+                )
+            key = admitted
+        _, version, worker_name = key
+        base = str(config.service.workers[worker_name]).rstrip("/")
+        endpoint = f"{base}/internal/models/{model_id}/versions/{version}/infer"
+        profile = config.models[model_id].profile
+        total_budget = (
+            min(timeout, profile.deadline_seconds)
+            if profile and profile.deadline_seconds
+            else timeout
         )
+        remaining = total_budget - (monotonic() - started)
+        successful = False
+        wait_seconds = 0.0
         try:
-            async with asyncio.timeout(timeout):
+            if remaining <= 0:
+                raise TimeoutError("Request deadline exceeded")
+            async with asyncio.timeout(remaining):
                 upstream = await client.post(
                     endpoint,
                     content=image,
                     headers={
                         "Content-Type": content_type,
-                        "X-Inference-Timeout-Ms": str(max(1, round(timeout * 1000))),
+                        "X-Inference-Timeout-Ms": str(max(1, round(remaining * 1000))),
                     },
+                )
+            successful = upstream.is_success
+            with suppress(ValueError):
+                wait_seconds = (
+                    float(upstream.headers.get("X-Worker-Queue-Ms", "0")) / 1000
                 )
         except (TimeoutError, httpx.TimeoutException) as error:
             raise HTTPException(
@@ -176,6 +231,17 @@ def create_app(
             raise HTTPException(
                 status_code=503, detail="Worker is unavailable"
             ) from error
+        finally:
+            if controller is not None:
+                controller.release(key)
+                controller.observe(
+                    model_id,
+                    monotonic() - started,
+                    successful,
+                    len(image),
+                    revision=revision,
+                    queued=wait_seconds,
+                )
 
         upstream_type = upstream.headers.get("content-type")
         headers = {"Content-Type": upstream_type} if upstream_type is not None else None

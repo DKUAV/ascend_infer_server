@@ -4,10 +4,47 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 type ModelId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
 type ModelVersion = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
+type Runtime = Literal["om", "torch"]
+
+
+class WorkerCapacity(BaseModel):
+    """Describe the runtime and measured usable memory of one card."""
+
+    runtime: Runtime
+    memory_bytes: int = Field(gt=0)
+    headroom_bytes: int = Field(default=0, ge=0)
+
+
+class ModelProfile(BaseModel):
+    """Describe measured resource demands for one active release."""
+
+    runtime: Runtime
+    resident_bytes: int = Field(gt=0)
+    load_bytes: int = Field(gt=0)
+    workspace_bytes: int = Field(default=0, ge=0)
+    service_seconds: float = Field(gt=0, allow_inf_nan=False)
+    estimated_rps: float = Field(default=1, ge=0, allow_inf_nan=False)
+    deadline_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    compatible_workers: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_peak(self) -> "ModelProfile":
+        """Require the measured load peak to cover the resident footprint."""
+        if self.load_bytes < self.resident_bytes:
+            raise ValueError("load_bytes must cover resident_bytes")
+        return self
 
 
 class ServiceConfig(BaseModel):
@@ -16,10 +53,15 @@ class ServiceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     workers: dict[str, AnyHttpUrl]
+    worker_inventory: dict[str, WorkerCapacity] = Field(default_factory=dict)
     models: Path = Path("models.yaml")
     initial_plan: Path = Path("placement.yaml")
-    startup_plan: Literal["initial"] = "initial"
-    auto_schedule: Literal[False] = False
+    startup_plan: Literal["initial", "best"] = "initial"
+    auto_schedule: bool = False
+    state_db: Path = Path("placement.sqlite3")
+    observation_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    control_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    latency_target_seconds: float = Field(default=1, gt=0, allow_inf_nan=False)
     request_timeout_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
 
 
@@ -30,6 +72,7 @@ class ModelRelease(BaseModel):
 
     version: ModelVersion
     task: Annotated[str, Field(min_length=1)]
+    profile: ModelProfile | None = None
 
 
 class Placement(BaseModel):
@@ -39,7 +82,13 @@ class Placement(BaseModel):
 
     version: ModelVersion
     worker: str
+    replicas: tuple[str, ...] = ()
     residency: Literal["resident", "on_demand"] = "resident"
+
+    @property
+    def workers(self) -> tuple[str, ...]:
+        """Return the primary worker and replica workers in routing order."""
+        return (self.worker, *self.replicas)
 
 
 class GatewayConfig(BaseModel):
@@ -48,6 +97,45 @@ class GatewayConfig(BaseModel):
     service: ServiceConfig
     models: dict[ModelId, ModelRelease]
     placement: dict[ModelId, Placement]
+
+    def validate_placement(self, placement: dict[ModelId, Placement]) -> None:
+        """Check model versions, compatibility, and references in a plan."""
+        if self.models.keys() != placement.keys():
+            raise ValueError(
+                "Initial placement must assign every configured model exactly once"
+            )
+        for name, assignment in placement.items():
+            release = self.models[name]
+            if release.version != assignment.version:
+                raise ValueError(
+                    f"Placement for {name!r} must use its active model version"
+                )
+            if len(set(assignment.workers)) != len(assignment.workers):
+                raise ValueError(f"Repeated worker in placement for {name!r}")
+            if assignment.replicas and not self.service.worker_inventory:
+                raise ValueError(f"Replicas for {name!r} require a worker inventory")
+            for worker in assignment.workers:
+                if worker not in self.service.workers:
+                    raise ValueError(
+                        f"Placement for {name!r} uses unknown worker {worker!r}"
+                    )
+                if (
+                    self.service.worker_inventory
+                    and worker not in self.service.worker_inventory
+                ):
+                    raise ValueError(
+                        f"Placement for {name!r} uses unmanaged worker {worker!r}"
+                    )
+                profile = release.profile
+                if profile is not None and worker in self.service.worker_inventory:
+                    capacity = self.service.worker_inventory[worker]
+                    if profile.runtime != capacity.runtime or (
+                        profile.compatible_workers
+                        and worker not in profile.compatible_workers
+                    ):
+                        raise ValueError(
+                            f"Placement for {name!r} uses incompatible worker {worker!r}"
+                        )
 
 
 def load_config(path: Path) -> GatewayConfig:
@@ -68,8 +156,27 @@ def load_config(path: Path) -> GatewayConfig:
     ValueError
         A file is unreadable or invalid, or a model has an invalid placement.
     """
+    service, models = load_manifest(path)
+    placement_path = path.parent / service.initial_plan
+
+    config = GatewayConfig.model_validate(
+        {
+            "service": service,
+            "models": models,
+            "placement": _read_yaml(placement_path),
+        }
+    )
+    config.validate_placement(config.placement)
+    return config
+
+
+def load_manifest(path: Path) -> tuple[ServiceConfig, dict[ModelId, ModelRelease]]:
+    """Load model and worker declarations without requiring a placement file."""
     try:
         service = ServiceConfig.model_validate(_read_yaml(path))
+        models = TypeAdapter(dict[ModelId, ModelRelease]).validate_python(
+            _read_yaml(path.parent / service.models)
+        )
     except ValidationError as error:
         raise ValueError(f"Invalid configuration in {path}: {error}") from error
     for worker, endpoint in service.workers.items():
@@ -77,30 +184,22 @@ def load_config(path: Path) -> GatewayConfig:
             raise ValueError(
                 f"Worker {worker!r} must use a base URL without a query or fragment"
             )
-    models_path = path.parent / service.models
-    placement_path = path.parent / service.initial_plan
-
-    config = GatewayConfig.model_validate(
-        {
-            "service": service,
-            "models": _read_yaml(models_path),
-            "placement": _read_yaml(placement_path),
-        }
+    if not service.worker_inventory.keys() <= service.workers.keys():
+        raise ValueError("Worker inventory entries must have an HTTP address")
+    scheduling = bool(
+        service.worker_inventory
+        or service.auto_schedule
+        or service.startup_plan == "best"
     )
-    if config.models.keys() != config.placement.keys():
+    if scheduling and (
+        not service.worker_inventory
+        or any(model.profile is None for model in models.values())
+    ):
         raise ValueError(
-            "Initial placement must assign every configured model exactly once"
+            "Invalid configuration: scheduling needs worker inventory and model profiles"
         )
-    for model_id, assignment in config.placement.items():
-        if config.models[model_id].version != assignment.version:
-            raise ValueError(
-                f"Placement for {model_id!r} must use its active model version"
-            )
-        if assignment.worker not in service.workers:
-            raise ValueError(
-                f"Placement for {model_id!r} uses unknown worker {assignment.worker!r}"
-            )
-    return config
+    service.state_db = path.parent / service.state_db
+    return service, models
 
 
 def _read_yaml(path: Path) -> object:
