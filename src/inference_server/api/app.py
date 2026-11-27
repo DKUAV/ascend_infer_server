@@ -10,7 +10,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ValidationError
 
-from inference_server.api.config import GatewayConfig
+from inference_server.api.config import GatewayConfig, VlmConfig
 from inference_server.placement.controller import Controller
 
 type Availability = Literal["ready", "cold", "unavailable"]
@@ -28,6 +28,18 @@ class WorkerState(BaseModel):
     """Describe the models currently served by a worker."""
 
     models: list[WorkerModelState]
+
+
+class VlmModel(BaseModel):
+    """Read the public serving name reported by vLLM."""
+
+    id: str
+
+
+class VlmModels(BaseModel):
+    """Read the vLLM model-list response."""
+
+    data: list[VlmModel]
 
 
 def create_app(
@@ -113,7 +125,7 @@ def create_app(
         client = cast(httpx.AsyncClient, request.state.worker_client)
         controller = cast(Controller | None, request.state.controller)
         if controller is not None:
-            return {
+            catalog = {
                 "data": [
                     {
                         "id": name,
@@ -124,29 +136,13 @@ def create_app(
                     for name, release in sorted(config.models.items())
                 ]
             }
-        workers = sorted(
-            {assignment.worker for assignment in config.placement.values()}
-        )
-        states = await asyncio.gather(
-            *(
-                _worker_status(client, str(config.service.workers[worker]), timeout)
-                for worker in workers
+        else:
+            catalog = await _static_catalog(client, config, timeout)
+        if config.service.vlm is not None:
+            catalog["data"].append(
+                await _vlm_entry(client, config.service.vlm, timeout)
             )
-        )
-        availability = dict(zip(workers, states, strict=True))
-        return {
-            "data": [
-                {
-                    "id": model_id,
-                    "version": release.version,
-                    "task": release.task,
-                    "availability": availability[config.placement[model_id].worker].get(
-                        (model_id, release.version), "unavailable"
-                    ),
-                }
-                for model_id, release in sorted(config.models.items())
-            ]
-        }
+        return catalog
 
     @app.post("/v1/vision/{model_id}/infer", response_class=Response)
     async def infer(model_id: str, request: Request) -> Response:
@@ -250,6 +246,57 @@ def create_app(
         )
 
     return app
+
+
+async def _static_catalog(
+    client: httpx.AsyncClient, config: GatewayConfig, timeout: float
+) -> dict[str, list[dict[str, str]]]:
+    """Fetch readiness from the externally managed worker endpoints."""
+    workers = sorted({assignment.worker for assignment in config.placement.values()})
+    states = await asyncio.gather(
+        *(
+            _worker_status(client, str(config.service.workers[worker]), timeout)
+            for worker in workers
+        )
+    )
+    availability = dict(zip(workers, states, strict=True))
+    return {
+        "data": [
+            {
+                "id": name,
+                "version": release.version,
+                "task": release.task,
+                "availability": availability[config.placement[name].worker].get(
+                    (name, release.version), "unavailable"
+                ),
+            }
+            for name, release in sorted(config.models.items())
+        ]
+    }
+
+
+async def _vlm_entry(
+    client: httpx.AsyncClient, vlm: VlmConfig, timeout: float
+) -> dict[str, str]:
+    """Report whether the independently deployed VLM exposes its configured name."""
+    availability = "unavailable"
+    try:
+        async with asyncio.timeout(timeout):
+            response = await client.get(f"{str(vlm.url).rstrip('/')}/v1/models")
+        response.raise_for_status()
+        if any(
+            model.id == vlm.model_id
+            for model in VlmModels.model_validate_json(response.content).data
+        ):
+            availability = "ready"
+    except (TimeoutError, httpx.HTTPError, ValidationError):
+        pass
+    return {
+        "id": vlm.model_id,
+        "version": vlm.version,
+        "task": "vision_language",
+        "availability": availability,
+    }
 
 
 async def _worker_status(

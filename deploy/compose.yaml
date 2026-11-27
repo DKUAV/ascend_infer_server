@@ -1,0 +1,100 @@
+x-worker: &worker
+  image: ${WORKER_IMAGE:-ghcr.io/dkuav/ascend_infer_server-worker:main}
+  platform: linux/arm64
+  runtime: ascend
+  restart: unless-stopped
+  networks: [worker-link]
+  environment: &worker-env
+    SSH_MODE: disabled
+    PYTHONPATH: /adapters
+  command: [inference-worker, --config, /etc/inference-server/worker-om.yaml]
+  healthcheck:
+    test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+
+x-mounts:
+  config: &config-mount ${CONFIG_DIR:-./config}:/etc/inference-server:ro
+  models: &model-mount ${MODELS_DIR:-./models}:/models:ro
+  adapters: &adapter-mount ${ADAPTERS_DIR:-./adapters}:/adapters:ro
+
+services:
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports:
+      - "${INFERENCE_BIND:-127.0.0.1}:${INFERENCE_PORT:-8080}:8080"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${INFERENCE_ACCESS_FILE:-./nginx-access.conf}:/etc/nginx/inference-access.conf:ro
+    depends_on: [api, vlm]
+
+  api:
+    image: ${API_IMAGE:-ghcr.io/dkuav/ascend_infer_server:main}
+    platform: linux/arm64
+    restart: unless-stopped
+    networks: [default, worker-link]
+    volumes:
+      - *config-mount
+      - placement-state:/state
+
+  vlm:
+    image: ${VLLM_IMAGE:?Set VLLM_IMAGE to the qualified Ascend A2 image}
+    platform: linux/arm64
+    runtime: ascend
+    restart: unless-stopped
+    environment:
+      ASCEND_VISIBLE_DEVICES: "0"
+      VLLM_MEDIA_DOMAINS: ${VLLM_MEDIA_DOMAINS:-invalid.invalid}
+      VLLM_MEDIA_URL_ALLOW_REDIRECTS: "0"
+    shm_size: 1gb
+    command: [/bin/bash, /etc/inference-server/start-vlm.sh]
+    volumes:
+      - *model-mount
+      - ./start-vlm.sh:/etc/inference-server/start-vlm.sh:ro
+
+  om-1:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "1"}
+    volumes: [*config-mount, *model-mount, *adapter-mount, "om-1-state:/state"]
+  om-2:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "2"}
+    volumes: [*config-mount, *model-mount, *adapter-mount, "om-2-state:/state"]
+  om-3:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "3"}
+    volumes: [*config-mount, *model-mount, *adapter-mount, "om-3-state:/state"]
+  om-4:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "4"}
+    volumes: [*config-mount, *model-mount, *adapter-mount, "om-4-state:/state"]
+  torch-5:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "5"}
+    command: [inference-worker, --config, /etc/inference-server/worker-torch.yaml]
+    volumes: [*config-mount, *model-mount, *adapter-mount, "torch-5-state:/state"]
+  torch-6:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "6"}
+    command: [inference-worker, --config, /etc/inference-server/worker-torch.yaml]
+    volumes: [*config-mount, *model-mount, *adapter-mount, "torch-6-state:/state"]
+  om-7:
+    <<: *worker
+    environment: {<<: *worker-env, ASCEND_VISIBLE_DEVICES: "7"}
+    volumes: [*config-mount, *model-mount, *adapter-mount, "om-7-state:/state"]
+
+volumes:
+  placement-state:
+  om-1-state:
+  om-2-state:
+  om-3-state:
+  om-4-state:
+  torch-5-state:
+  torch-6-state:
+  om-7-state:
+
+networks:
+  worker-link:
+    internal: true

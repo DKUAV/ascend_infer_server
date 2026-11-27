@@ -1,0 +1,4 @@
+runtime: torch
+headroom_bytes: 2147483648
+fault_file: /state/faults.json
+models: {}

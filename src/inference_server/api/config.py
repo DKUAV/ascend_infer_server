@@ -27,6 +27,16 @@ class WorkerCapacity(BaseModel):
     headroom_bytes: int = Field(default=0, ge=0)
 
 
+class VlmConfig(BaseModel):
+    """Declare the independently served VLM catalog entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: AnyHttpUrl
+    model_id: str = Field(min_length=1)
+    version: ModelVersion
+
+
 class ModelProfile(BaseModel):
     """Describe measured resource demands for one active release."""
 
@@ -62,6 +72,7 @@ class ServiceConfig(BaseModel):
     observation_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     control_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     latency_target_seconds: float = Field(default=1, gt=0, allow_inf_nan=False)
+    vlm: VlmConfig | None = None
     request_timeout_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
 
 
@@ -186,6 +197,12 @@ def load_manifest(path: Path) -> tuple[ServiceConfig, dict[ModelId, ModelRelease
             )
     if not service.worker_inventory.keys() <= service.workers.keys():
         raise ValueError("Worker inventory entries must have an HTTP address")
+    if service.vlm is not None and service.vlm.model_id in models:
+        raise ValueError("The VLM must have a distinct public model ID")
+    if service.vlm is not None and (
+        service.vlm.url.query is not None or service.vlm.url.fragment is not None
+    ):
+        raise ValueError("The VLM must use a base URL without a query or fragment")
     scheduling = bool(
         service.worker_inventory
         or service.auto_schedule

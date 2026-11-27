@@ -6,3 +6,4 @@
 !dist/*.whl
 !deploy/
 !deploy/Dockerfile.api
+!deploy/Dockerfile.worker

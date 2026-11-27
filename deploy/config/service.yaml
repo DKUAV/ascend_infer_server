@@ -1,0 +1,25 @@
+workers:
+  om-1: http://om-1:8001
+  om-2: http://om-2:8001
+  om-3: http://om-3:8001
+  om-4: http://om-4:8001
+  torch-5: http://torch-5:8001
+  torch-6: http://torch-6:8001
+  om-7: http://om-7:8001
+
+worker_inventory:
+  om-1: &om {runtime: om, memory_bytes: 34359738368, headroom_bytes: 2147483648}
+  om-2: *om
+  om-3: *om
+  om-4: *om
+  torch-5: &torch {runtime: torch, memory_bytes: 34359738368, headroom_bytes: 2147483648}
+  torch-6: *torch
+  om-7: *om
+
+startup_plan: initial
+auto_schedule: false
+state_db: /state/placement.sqlite3
+vlm:
+  url: http://vlm:8000
+  model_id: qwen-vl
+  version: "1"

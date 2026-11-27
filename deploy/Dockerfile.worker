@@ -1,0 +1,9 @@
+FROM ghcr.io/dkuav/ascend-peft:2.10.0.post7-cann9.2.0-peft-910b-ubuntu22.04-py3.12@sha256:26012827c1c1881313dffc64ce97dfb5075e1723f79c8285a72ddc6908a4c8c2
+
+ENV SSH_MODE=disabled PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+COPY dist/*.whl /tmp/wheels/
+RUN python3 -m pip install --no-cache-dir --constraint /opt/image-python/peft-constraints.txt /tmp/wheels/*.whl \
+    && ascend-pip-check \
+    && rm -rf /tmp/wheels
+EXPOSE 8001
+CMD ["inference-worker", "--config", "/etc/inference-server/worker-om.yaml"]

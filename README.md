@@ -15,7 +15,7 @@ uv run pytest
 uv build --wheel
 ```
 
-GitHub Actions checks formatting and types and runs the CPU tests. It builds and smoke-tests a Linux ARM64 gateway image. Successful runs on `main` publish it to `ghcr.io/dkuav/ascend_infer_server` with the `main` and `sha-<commit>` tags. The tests use loopback or simulated worker responses. Qualify the Ascend runtimes separately on the internal 910B2 host.
+GitHub Actions runs CPU tests and validates Compose. It builds and checks the Linux ARM64 gateway and Worker images. Successful runs on `main` publish `ghcr.io/dkuav/ascend_infer_server` and `ghcr.io/dkuav/ascend_infer_server-worker` with the `main` and `sha-<commit>` tags. Qualify the Ascend runtimes separately on the internal 910B2 host.
 
 ## Run the gateway
 
@@ -48,4 +48,26 @@ helmet-det:
 
 Run `uv run inference-server --config /path/to/service.yaml`. The gateway exposes `/healthz`, `/v1/models`, and `POST /v1/vision/{model_id}/infer`. Send the image bytes with `Content-Type: image/jpeg` or `Content-Type: image/png`.
 
-The worker contract uses `GET /internal/state` for readiness and `POST /internal/models/{model_id}/versions/{version}/infer` for inference. Readiness is a JSON object with a `models` list. Each entry includes `model_id`, `version`, and `availability` (`ready`, `cold`, or `unavailable`). The first implementation uses the configured initial placement. Ascend model execution and automatic placement are later implementation steps in the design.
+The worker contract uses `GET /internal/state` for readiness and `POST /internal/models/{model_id}/versions/{version}/infer` for inference. Readiness is a JSON object with a `models` list. Each entry includes `model_id`, `version`, and `availability` (`ready`, `cold`, or `unavailable`). This minimal configuration uses an externally managed worker. Add `worker_inventory` and measured model profiles to let the gateway manage residency and placement.
+
+## Deploy on the Ascend host
+
+The [Compose files](deploy/compose.yaml) allocate card 0 to vLLM, cards 1–4 and 7 to OM, and cards 5–6 to TorchNPU. Install a compatible host driver and Ascend Docker Runtime. Set `VLLM_IMAGE` to the verified A2 image and place its weights under `MODELS_DIR/vlm`. Supply `CONFIG_DIR`, `MODELS_DIR`, and `ADAPTERS_DIR` as host directories. The versioned manifests under `deploy/config` are an empty starting point. Replace the example NPU memory budgets with measured values. Nginx listens on loopback port 8080 by default and applies the mounted IP allowlist. Set `INFERENCE_BIND` and `INFERENCE_ACCESS_FILE` to match the site's internal interface and caller networks.
+
+For each vision release, declare the public version and measured `profile` in `models.yaml`. A profile names the runtime and includes `resident_bytes`, `load_bytes`, `workspace_bytes`, and `service_seconds`. Each compatible worker manifest lists the same ID and version, the artifact path, a warmup `sample`, an `adapter` reference, and its memory budget. Absolute model paths refer to the container mount under `/models`. The `residency` field in a worker manifest controls standalone startup. A managed deployment applies the gateway placement instead.
+
+Use inline image data for VLM requests by default. For deployments that fetch remote images, set `VLLM_MEDIA_DOMAINS` to the trusted hostnames separated by spaces. vLLM disables media redirects and vision workers use an isolated Compose network. [vLLM media URL controls](https://docs.vllm.ai/en/stable/usage/security/#4-restrict-domains-access-for-media-urls)
+
+An OM adapter factory is a trusted Python `module:factory` under the adapters mount. It takes the `.om` path and returns an object implementing `prepare(image)` and `finish(image, outputs)`. Provide input bytes in graph index order and return a `Prediction` with the native result bytes and media type. The bundled executor handles static OM tensor buffers; model-specific resize, normalization, and output decoding belong to the codec. A TorchNPU factory takes the checkpoint path and the logical `npu` device string and returns an object implementing `predict(image)` and `close()`. Package its network definition and Python dependencies with the adapter or a compatible derivative of the worker image.
+
+Generate the initial allocation with `inference-plan --config /path/to/service.yaml --output /path/to/candidate.yaml`. Review and approve it as `placement.yaml`. Set `startup_plan: best` to restore a compatible verified revision, and `auto_schedule: true` to allow the service to apply measured changes. The placement store and worker fault counters use persistent Compose volumes.
+
+Authenticate Docker to GHCR with access to the image packages. For deployment releases, set `API_IMAGE` and `WORKER_IMAGE` to the approved `sha-<commit>` tags. Pull the images before starting or updating the stack.
+
+```sh
+docker compose -f deploy/compose.yaml config --quiet
+docker compose -f deploy/compose.yaml pull
+docker compose -f deploy/compose.yaml up -d
+```
+
+Verify model outputs against the reference images, measure cold and resident timings under mixed load, and check watchdog recovery on the target server. The [service design](docs/inference-service-design.md#implementation-and-verification-sequence) lists the acceptance cases.
