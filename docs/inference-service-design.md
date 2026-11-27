@@ -14,7 +14,7 @@ Vision scheduler → worker load and unload operations
                  → versioned routing and placement state
 ```
 
-Use Docker Compose for Nginx, the vision service, the vision workers, and vLLM. Run the vision HTTP API, catalog, and scheduler in one CPU service with one routing-state owner. Start with one worker process per active vision card. Each worker uses one runtime image and can host multiple models. The API reads its current routing table in memory. It can serve requests while the scheduler is observing load or preparing a change. Keep backend ports on the deployment network. Mount model artifacts read-only and place the scheduler database on persistent local storage. Validate the worker images together against the host driver and firmware. [Compose startup and health checks](https://docs.docker.com/compose/how-tos/startup-order/) · [vLLM Ascend installation](https://docs.vllm.ai/projects/ascend/en/main/getting_started/installation.html)
+Use Docker Compose for Nginx, the vision service, the vision workers, and vLLM. Run the vision HTTP API, catalog, and scheduler in one CPU service with one routing-state owner. Start with one worker container and one worker process per active vision card. Each worker uses one runtime image and can host multiple models. The API reads its current routing table in memory. It can serve requests while the scheduler is observing load or preparing a change. Keep backend ports on the deployment network. Mount model artifacts read-only and place the scheduler database on persistent local storage. Validate the worker images together against the host driver and firmware. [Compose startup and health checks](https://docs.docker.com/compose/how-tos/startup-order/) · [vLLM Ascend installation](https://docs.vllm.ai/projects/ascend/en/main/getting_started/installation.html)
 
 | Logical cards | Proposed starting allocation |
 | --- | --- |
@@ -24,6 +24,21 @@ Use Docker Compose for Nginx, the vision service, the vision workers, and vLLM. 
 | 7 | Flexible capacity for qualification, migration headroom, or the first group that hits a capacity limit. |
 
 The card indices illustrate the initial layout. Bind them to the actual device inventory in deployment configuration. Assign the flexible card a compatible worker image before making it available to the scheduler. Use measured memory and mixed-load performance to set the OM and TorchNPU split.
+
+## Python tooling and packaging
+
+Use the Luciole `minifly` project as the reference for Python tooling. Target Python 3.12 to match the Luciole Ascend worker base. Manage project and development dependencies with `uv` and commit `uv.lock`. Add only the dependencies the inference service needs and preserve the validated device runtime versions in the worker images.
+
+- **Formatting and linting.** Configure Ruff with `target-version = "py312"` and double quotes. Keep its default checks for unused imports and f-strings without placeholders. [Ruff configuration](https://docs.astral.sh/ruff/configuration/)
+- **Type checking.** Include `ty` in the development dependency group and run it against the annotated Python source.
+- **Packaging.** Build the `src/inference_server` package with Hatchling. Use `hatch-vcs` for Git-derived versions and generate `src/inference_server/_version.py` at build time. Build the release wheel from a checkout with Git metadata and use it in the API and worker images. [Hatch VCS](https://github.com/ofek/hatch-vcs) · [uv build guide](https://docs.astral.sh/uv/guides/package/)
+
+```sh
+uv run ruff format --check
+uv run ruff check
+uv run ty check
+uv build --wheel
+```
 
 ## Model artifacts and runtime interfaces
 
@@ -51,6 +66,18 @@ Each worker owns the queue and concurrency limit for its card. Start with one ac
 The worker owns the actual load, execution, and eviction state. Budget from measured loaded memory, load peaks, and inference workspace at supported image sizes and concurrency. Reserve capacity for operations already admitted. Serialize changes to residency on a card and evict only models with no queued or executing work for that version. Start with the least recently used eligible model. For OM, unload the model and release the buffers the executor owns. For TorchNPU, qualify repeated unload and reload on the actual worker stack before enabling eviction. `empty_cache()` releases unused allocator cache, so validate that the application releases its live model and tensor references. [AscendCL model unload guide](https://www.hiascend.com/developer/techArticles/20231020-1?envFlag=1) · [TorchNPU memory management](https://github.com/Ascend/pytorch/blob/master/torch_npu/npu/memory.py)
 
 Keep the launch models resident where they fit with execution headroom. Use on-demand placement where capacity requires it, and treat the initial assignments as provisional. Measure cold-start latency separately from resident inference. Check the effect of cold loads on colocated models during mixed-load tests. If a load would exceed the worker's memory budget or an applicable request deadline, return a temporary capacity or deadline error.
+
+## Model fault isolation and worker recovery
+
+| Failure | Recovery |
+| --- | --- |
+| Individual request fails | Return the request error and record the cause. Treat a client deadline, invalid image, or capacity rejection as a request outcome. Detect a worker stall using a separate device execution progress check. |
+| One model fails to load or repeatedly fails during inference | Mark that model version unready on the affected worker. Continue serving healthy colocated models. Route new requests to a ready replica of the same version when available. After device work for the failed instance completes, attempt a bounded unload, reload, and warmup. Restore its route after validation. |
+| Worker process crashes, device execution stalls persistently, or the NPU context fails irrecoverably | Remove the worker's routes and restart only its container. Restore each model's route as its readiness is confirmed, starting with the configured resident models. |
+
+The vision API uses worker and model readiness to decide where to admit traffic. Docker's restart policy handles container exit. Use a watchdog that can terminate a persistently stalled worker process even if the worker's HTTP handlers or device thread are blocked. Set the watchdog timeout from observed device execution progress and supported workloads. [Docker health checks](https://docs.docker.com/reference/dockerfile/#healthcheck) · [Docker restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/)
+
+Limit recovery attempts. When repeated worker crashes can be traced to the same model version, suspend loading that version across worker restarts and exclude it from new placements until an operator resolves the fault. Record the model version, worker, device, and last operation so a repeated failure can be investigated.
 
 ## Generating the initial placement
 
@@ -119,5 +146,7 @@ When starting with `best`, check the saved plan against the current model versio
 | 4. Qualify migration and persistence | Move a model manually through warmup, route commit, and drain. Test target warmup failure, persistence failure, and restart before and after cutover. Verify the active route, saved snapshot, and startup behavior for `initial`, `best`, and an incompatible saved plan. |
 | 5. Observe scheduling recommendations | Replay sustained shifts and short spikes in vision load while the VLM is active. Confirm that recommended moves protect P95 and headroom and converge to a stable placement for steady traffic. |
 | 6. Enable automatic placement | Repeat the replay with automatic changes enabled. Verify that each effective plan is saved, sample windows qualify the best plan, and restarting from `best` reproduces the selected placement with scheduling enabled or disabled. |
+
+Inject a model load or inference failure with two models on the same worker and verify that the healthy model remains available. Test a worker crash and a device execution stall, then verify route withdrawal, single-container recovery, and per-model readiness. Repeat a crash attributed to the same model version and verify that recovery skips that version.
 
 Start calibration with the launch model inventory, representative image sizes, and video send rates. Use measured request latency and traffic patterns to refine residency after deployment. Add any model-specific deadlines as the business defines them. The VLM verification uses the actual checkpoint and host software stack. Confirm whether its one-second target applies to first visible content or the complete response.
