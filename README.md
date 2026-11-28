@@ -17,7 +17,7 @@ uv build --wheel
 
 GitHub Actions runs CPU tests and validates Compose. Pull requests and pushes to `main` skip CI when they only change `README.md` or files under `docs/`. Pull requests also build and check the Linux ARM64 gateway and Worker images. Pushes to `main` run the test job only.
 
-To publish images from `main`, run the CI workflow manually with `main` selected. A successful run publishes `ghcr.io/dkuav/ascend_infer_server` and `ghcr.io/dkuav/ascend_infer_server-worker` with `sha-<full commit SHA>` for the commit selected by the run.
+To publish images from `main`, run the CI workflow manually with `main` selected. A successful run publishes `ghcr.io/dkuav/ascend_infer_server` and `ghcr.io/dkuav/ascend_infer_server-worker` with a tag such as `0.0.1.dev11-gddf31936fed5`. The tag combines the Hatch VCS version of the wheel shared by both images and the first 12 characters of the selected commit SHA. Both images record the exact wheel version and full commit SHA in their OCI version and revision labels.
 
 Push a Docker-compatible Git version tag beginning with `v`, such as `v0.1.0` or `v0.1.0-rc.1`, to publish both images with the same tag. Version tags trigger CI even for a documentation-only commit. Qualify the Ascend runtimes separately on the internal 910B2 host.
 
@@ -66,7 +66,7 @@ An OM adapter factory is a trusted Python `module:factory` under the adapters mo
 
 Follow the [model onboarding guide](docs/model-onboarding.md) to export and compile OM artifacts and measure each release. Generate the initial allocation with `inference-plan --config /path/to/service.yaml --output /path/to/candidate.yaml`. Review and approve it as `placement.yaml`. Set `startup_plan: best` to restore a compatible verified revision, and `auto_schedule: true` to allow the service to apply measured changes. The placement store and worker fault counters use persistent Compose volumes.
 
-Authenticate Docker to GHCR with access to the image packages. Set `API_IMAGE` and `WORKER_IMAGE` to full image references with the same approved version tag or `sha-<full commit SHA>` tag. Pull the images before starting or updating the stack.
+Authenticate Docker to GHCR with access to the image packages. Set `API_IMAGE` and `WORKER_IMAGE` to full image references with the same approved release tag or manual build tag. Pull the images before starting or updating the stack.
 
 ```sh
 export API_IMAGE=ghcr.io/dkuav/ascend_infer_server:v0.1.0
