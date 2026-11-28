@@ -194,9 +194,10 @@ def suggest(
     workers: dict[str, WorkerCapacity],
     demand: dict[str, float],
     cool: set[str],
-    healthy: set[str],
     cold_starts: dict[str, int],
     pressure: set[str],
+    *,
+    targets: dict[str, set[str]],
 ) -> Change | None:
     """Propose one useful move, replica, or residency adjustment."""
     current = utilization(plan, demand, workers)
@@ -210,7 +211,7 @@ def suggest(
         if (
             placement.residency == "on_demand"
             and cold_starts.get(name, 0) >= 2
-            and placement.worker in healthy
+            and placement.worker in targets[name]
         ):
             resident = placement.model_copy(update={"residency": "resident"})
             if fits({**plan, name: resident}, profiles, workers):
@@ -228,7 +229,7 @@ def suggest(
         if busiest < 0.85 or placement.residency == "on_demand":
             continue
         for worker in candidates(profile, workers):
-            if worker in placement.workers or worker not in healthy:
+            if worker in placement.workers or worker not in targets[name]:
                 continue
             if demand.get(name, 0) > 0.85 and len(placement.workers) == 1:
                 candidate = placement.model_copy(update={"replicas": (worker,)})

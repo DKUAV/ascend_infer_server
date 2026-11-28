@@ -40,6 +40,37 @@ class ModelState(BaseModel):
     execution_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
     cold_starts: int = Field(default=0, ge=0)
 
+    def follows(self, residency: str) -> bool:
+        """Check that the worker applied a policy and can serve accordingly.
+
+        Parameters
+        ----------
+        residency
+            Desired policy for this model instance.
+
+        Returns
+        -------
+        bool
+            Whether the reported policy and readiness satisfy the request.
+        """
+        expected = {
+            "resident": {"ready"},
+            "on_demand": {"ready", "cold"},
+            "disabled": {"unavailable"},
+        }
+        return self.residency == residency and self.availability in expected[residency]
+
+    @property
+    def counters(self) -> tuple[int, float, int]:
+        """Read the cumulative worker counters for this release.
+
+        Returns
+        -------
+        tuple[int, float, int]
+            Completions, execution seconds, and cold starts, in that order.
+        """
+        return self.completed, self.execution_seconds, self.cold_starts
+
 
 class WorkerState(BaseModel):
     """Describe the eligible releases and physical state of a worker."""
@@ -240,11 +271,7 @@ class Controller:
             for name, placement in plan.items()
             for worker in placement.workers
         }
-        actual = {
-            (model.model_id, model.version, worker): model
-            for worker, state in self.states.items()
-            for model in state.models
-        }
+        actual = self._reported_models()
         self.retiring.update(
             key
             for key, model in actual.items()
@@ -260,17 +287,7 @@ class Controller:
             for worker in placement.workers:
                 key = (name, placement.version, worker)
                 current = actual.get(key)
-                if (
-                    current is not None
-                    and current.residency == placement.residency
-                    and (
-                        current.availability == "ready"
-                        or (
-                            placement.residency == "on_demand"
-                            and current.availability == "cold"
-                        )
-                    )
-                ):
+                if current is not None and current.follows(placement.residency):
                     continue
                 success = await self._set(key, placement.residency) and success
         return success
@@ -316,30 +333,25 @@ class Controller:
         observed, self.observations = self.observations, {}
         demand = {}
         cold_starts: dict[str, int] = {}
-        samples: dict[Key, tuple[int, float, int]] = {}
+        actual = self._reported_models()
+        samples = {key: model.counters for key, model in actual.items()}
+        previous, self.previous = self.previous, samples
+        targets: dict[str, set[str]] = {name: set() for name in self.plan}
+        for name, version, worker in actual:
+            if name in self.plan and version == self.plan[name].version:
+                targets[name].add(worker)
         for name, profile in self.profiles.items():
             completed = 0
             execution = 0.0
-            for worker, state in self.states.items():
-                for model in state.models:
-                    if (
-                        model.model_id != name
-                        or model.version != self.plan[name].version
-                    ):
-                        continue
-                    key = (name, model.version, worker)
-                    current = (
-                        model.completed,
-                        model.execution_seconds,
-                        model.cold_starts,
-                    )
-                    samples[key] = current
-                    old = self.previous.get(key, current)
-                    completed += max(0, current[0] - old[0])
-                    execution += max(0, current[1] - old[1])
-                    cold_starts[name] = cold_starts.get(name, 0) + max(
-                        0, current[2] - old[2]
-                    )
+            for worker in targets[name]:
+                key = (name, self.plan[name].version, worker)
+                current = samples[key]
+                old = previous.get(key, current)
+                completed += max(0, current[0] - old[0])
+                execution += max(0, current[1] - old[1])
+                cold_starts[name] = cold_starts.get(name, 0) + max(
+                    0, current[2] - old[2]
+                )
             service = (
                 execution / completed
                 if completed and execution
@@ -347,12 +359,13 @@ class Controller:
             )
             if name in observed:
                 demand[name] = observed[name].count / duration * service
-        self.previous = samples
-
         total = sum(item.count for item in observed.values())
-        active_workers = {
-            worker for placement in self.plan.values() for worker in placement.workers
+        planned = {
+            (name, placement.version, worker): placement.residency
+            for name, placement in self.plan.items()
+            for worker in placement.workers
         }
+        active_workers = {worker for _, _, worker in planned}
         enough_memory = all(
             worker in self.states
             and self.states[worker].healthy
@@ -378,7 +391,8 @@ class Controller:
                 tail <= 1
                 and misses <= 0.05
                 and enough_memory
-                and all(self.availability(name) != "unavailable" for name in self.plan)
+                and planned.keys() <= previous.keys() & actual.keys()
+                and all(actual[key].follows(policy) for key, policy in planned.items())
             ):
                 await asyncio.to_thread(
                     self.store.evaluate,
@@ -387,12 +401,11 @@ class Controller:
                     (misses, tail, sum(cold_starts.values()) / total),
                 )
 
-        healthy = {worker for worker, state in self.states.items() if state.healthy}
         pressure = {
             worker
-            for worker in healthy
-            if self.states[worker].free_bytes
-            < self.inventory[worker].headroom_bytes * 1.5
+            for worker, state in self.states.items()
+            if state.healthy
+            and state.free_bytes < self.inventory[worker].headroom_bytes * 1.5
         }
         change = suggest(
             self.plan,
@@ -400,9 +413,9 @@ class Controller:
             self.inventory,
             demand,
             {name for name, expires in self.cooldown.items() if expires > now},
-            healthy,
             cold_starts,
             pressure,
+            targets=targets,
         )
         if (
             change is not None
@@ -460,7 +473,19 @@ class Controller:
         self.plan = plan
         self.changed_model = None
         self.observations.clear()
+        self.previous = {
+            key: model.counters for key, model in self._reported_models().items()
+        }
         self.window_started = monotonic()
+
+    def _reported_models(self) -> dict[Key, ModelState]:
+        """Index the exact releases reported by currently healthy workers."""
+        return {
+            (model.model_id, model.version, worker): model
+            for worker, state in self.states.items()
+            if state.healthy
+            for model in state.models
+        }
 
     def _availability(self, name: str, version: str, worker: str) -> Availability:
         """Read readiness of one version without doing I/O on the request path."""
@@ -524,15 +549,6 @@ class Controller:
         if not reported.healthy:
             return False
         for item in reported.models:
-            if (item.model_id, item.version) == (
-                name,
-                version,
-            ) and item.residency == policy:
-                if policy == "resident":
-                    return item.availability == "ready"
-                if policy == "on_demand":
-                    return item.availability in {"ready", "cold"}
-                return item.availability == "unavailable"
-        return policy == "disabled" and not any(
-            (item.model_id, item.version) == (name, version) for item in reported.models
-        )
+            if (item.model_id, item.version) == (name, version):
+                return item.follows(policy)
+        return policy == "disabled"

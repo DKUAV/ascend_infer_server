@@ -3,9 +3,11 @@
 import asyncio
 import sqlite3
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
+from pydantic import AnyHttpUrl
 
 from inference_server.api.config import (
     GatewayConfig,
@@ -114,15 +116,40 @@ def test_scheduler_suggests_replica_only_for_sustained_demand() -> None:
     plan = {"a": Placement(version="1", worker="left")}
     profiles = profiles_for({"a": release()})
     assert (
-        suggest(plan, profiles, workers, {"a": 0.1}, set(), set(workers), {}, set())
+        suggest(
+            plan,
+            profiles,
+            workers,
+            {"a": 0.1},
+            set(),
+            {},
+            set(),
+            targets={"a": set(workers)},
+        )
         is None
     )
     assert (
-        suggest(plan, profiles, workers, {"a": 1.2}, {"a"}, set(workers), {}, set())
+        suggest(
+            plan,
+            profiles,
+            workers,
+            {"a": 1.2},
+            {"a"},
+            {},
+            set(),
+            targets={"a": set(workers)},
+        )
         is None
     )
     change = suggest(
-        plan, profiles, workers, {"a": 1.2}, set(), set(workers), {}, set()
+        plan,
+        profiles,
+        workers,
+        {"a": 1.2},
+        set(),
+        {},
+        set(),
+        targets={"a": set(workers)},
     )
     assert change is not None and change.placement.replicas == ("right",)
 
@@ -150,6 +177,8 @@ class Cluster:
         """Start with two workers eligible for the same version."""
         self.residency = {"left": "disabled", "right": "disabled"}
         self.fail_right = False
+        self.missing: set[str] = set()
+        self.cold_starts: dict[str, int] = {}
         self.controls: list[tuple[str, str]] = []
 
     def http(self, request: httpx.Request) -> httpx.Response:
@@ -181,8 +210,11 @@ class Cluster:
                             "on_demand": "cold",
                             "disabled": "unavailable",
                         }[policy],
+                        "cold_starts": self.cold_starts.get(worker, 0),
                     }
-                ],
+                ]
+                if worker not in self.missing
+                else [],
             },
         )
 
@@ -326,16 +358,93 @@ def test_best_startup_reconciles_or_falls_back(
     asyncio.run(scenario())
 
 
+def test_best_requires_every_planned_replica(config: GatewayConfig) -> None:
+    """Record a verified plan only when every planned replica is available.
+
+    Parameters
+    ----------
+    config
+        Gateway with two eligible workers and a persistent score store.
+    """
+    config.placement["a"].replicas = ("right",)
+
+    async def scenario() -> None:
+        """Recover the second replica between two otherwise comparable windows."""
+        cluster = Cluster()
+        cluster.fail_right = True
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(cluster.http)
+        ) as client:
+            controller = Controller(config, client)
+            await controller.start()
+            assert controller.availability("a") == "ready"
+            for _ in range(3):
+                controller.observe("a", 0.3, True, 100)
+            await controller.evaluate()
+            assert controller.store.best(controller.deployment) is None
+
+            cluster.fail_right = False
+            assert await controller.reconcile(controller.plan)
+            for _ in range(3):
+                controller.observe("a", 0.3, True, 100)
+            await controller.evaluate()
+            assert controller.store.best(controller.deployment) == controller.plan
+
+    asyncio.run(scenario())
+
+
+def test_first_window_counts_cold_starts(
+    config: GatewayConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Subtract the startup counter snapshot from the first scored window.
+
+    Parameters
+    ----------
+    config
+        Gateway and worker addresses used for the measured placement.
+    monkeypatch
+        Record the score passed to the placement store.
+    """
+    config.placement["a"].residency = "on_demand"
+
+    async def scenario() -> None:
+        """Observe two new cold starts after the initial route is activated."""
+        cluster = Cluster()
+        cluster.cold_starts["left"] = 5
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(cluster.http)
+        ) as client:
+            controller = Controller(config, client)
+            score = Mock()
+            monkeypatch.setattr(controller.store, "evaluate", score)
+            await controller.start()
+            cluster.cold_starts["left"] = 7
+            await controller.refresh()
+            for _ in range(3):
+                controller.observe("a", 0.3, True, 100)
+            await controller.evaluate()
+            score.assert_called_once()
+            assert score.call_args.args[2] == (0, 0.3, pytest.approx(2 / 3))
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_periodic_scheduler_applies_only_enabled_sustained_changes(
     config: GatewayConfig, enabled: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Simulate enough sustained queue pressure to add a real route replica."""
     config.service.auto_schedule = enabled
+    config.service.workers["empty"] = AnyHttpUrl("http://empty")
+    config.service.worker_inventory["empty"] = WorkerCapacity(
+        runtime="om", memory_bytes=100
+    )
 
     async def scenario() -> None:
         """Feed two measured high-traffic windows into the controller."""
         cluster = Cluster()
+        cluster.residency["empty"] = "disabled"
+        cluster.missing.add("empty")
         timestamp = 100.0
         monkeypatch.setattr(controller_module, "monotonic", lambda: timestamp)
         async with httpx.AsyncClient(
