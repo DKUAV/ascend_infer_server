@@ -1,3 +1,6 @@
 vision:
   version: "1"
   worker: worker
+fragile:
+  version: "1"
+  worker: worker

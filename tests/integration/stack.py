@@ -3,6 +3,7 @@
 import json
 import subprocess
 from collections.abc import Callable, Iterator
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -82,7 +83,9 @@ def stack(compose: Callable[..., str]) -> Iterator[httpx.Client]:
     with httpx.Client(
         base_url=f"http://{address}", timeout=8, trust_env=False
     ) as client:
-        wait_for_catalog(client, {"vision": "ready", "test-vlm": "ready"})
+        wait_for_catalog(
+            client, {"vision": "ready", "fragile": "ready", "test-vlm": "ready"}
+        )
         yield client
 
 
@@ -117,6 +120,30 @@ def wait_for_catalog(client: httpx.Client, expected: dict[str, str]) -> None:
     pytest.fail(f"Expected catalog {expected}, last response was {observed!s}")
 
 
+def infer(client: httpx.Client, model: str, image: bytes) -> httpx.Response:
+    """Send one binary inference request to Nginx.
+
+    Parameters
+    ----------
+    client
+        HTTP client connected to the public port.
+    model
+        Public vision model ID.
+    image
+        Request bytes supplied to the test adapter.
+
+    Returns
+    -------
+    httpx.Response
+        Public response, including any routing or timeout error.
+    """
+    return client.post(
+        f"/v1/vision/{model}/infer",
+        content=image,
+        headers={"Content-Type": "image/png"},
+    )
+
+
 def test_vision_round_trip(stack: httpx.Client) -> None:
     """Forward binary input through Nginx to a real Gateway and Worker.
 
@@ -126,9 +153,7 @@ def test_vision_round_trip(stack: httpx.Client) -> None:
         HTTP client connected to the public port.
     """
     image = bytes(range(256)) * 4
-    response = stack.post(
-        "/v1/vision/vision/infer", content=image, headers={"Content-Type": "image/png"}
-    )
+    response = infer(stack, "vision", image)
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/octet-stream"
     assert response.content == image
@@ -169,3 +194,111 @@ def test_chat_streaming(stack: httpx.Client) -> None:
         assert next(lines) == ""
         assert stack.post(path, params={"release": "true"}).status_code == 204
         assert list(lines) == ["data: [DONE]", ""]
+
+
+def test_gateway_routes_recover_after_worker_outage(
+    stack: httpx.Client, compose: Callable[..., str]
+) -> None:
+    """Withdraw routes while the Worker is stopped and restore them on startup.
+
+    Parameters
+    ----------
+    stack
+        HTTP client connected to the public port.
+    compose
+        Runner for the isolated test project.
+    """
+    compose("stop", "--timeout", "5", "worker")
+    try:
+        wait_for_catalog(
+            stack,
+            {"vision": "unavailable", "fragile": "unavailable", "test-vlm": "ready"},
+        )
+        response = infer(stack, "vision", b"offline")
+        assert response.status_code == 503
+        assert response.json() == {"detail": "No model instance is ready"}
+    finally:
+        compose("start", "worker")
+    wait_for_catalog(stack, {"vision": "ready"})
+    recovered = infer(stack, "vision", b"recovered")
+    assert recovered.status_code == 200
+    assert recovered.content == b"recovered"
+
+
+def test_supervisor_restarts_and_quarantines_failing_release(
+    stack: httpx.Client, compose: Callable[..., str]
+) -> None:
+    """Restart after a crash and a stall, then isolate the repeatedly failing release.
+
+    Parameters
+    ----------
+    stack
+        HTTP client connected to the public port.
+    compose
+        Runner for the isolated test project.
+    """
+    wait_for_catalog(stack, {"fragile": "ready"})
+    container = compose("ps", "--quiet", "worker")
+    assert container
+
+    def wait_for_restart(count: int) -> None:
+        """Wait for Docker to restart the original container and for warmup to finish.
+
+        Parameters
+        ----------
+        count
+            Expected number of automatic restarts for the original container.
+        """
+        deadline = monotonic() + 30
+        observed = ""
+        while monotonic() < deadline:
+            observed = subprocess.check_output(
+                (
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{.RestartCount}} {{.State.Status}} {{.State.Health.Status}}",
+                    container,
+                ),
+                text=True,
+                timeout=5,
+            ).strip()
+            if observed == f"{count} running healthy":
+                return
+            sleep(0.2)
+        health = subprocess.check_output(
+            ("docker", "inspect", "--format", "{{json .State.Health.Log}}", container),
+            text=True,
+            timeout=5,
+        ).strip()
+        pytest.fail(
+            f"Expected {count} restarts and a healthy Worker, got {observed!r}. "
+            f"Last health probe: {(json.loads(health) or [])[-1:]!r}"
+        )
+
+    crash = infer(stack, "fragile", b"crash")
+    assert crash.status_code == 503
+    assert crash.json() == {"detail": "Worker is unavailable"}
+    wait_for_restart(1)
+    wait_for_catalog(stack, {"vision": "ready", "fragile": "ready"})
+    resumed = infer(stack, "fragile", b"resumed")
+    assert resumed.status_code == 200
+    assert resumed.content == b"resumed"
+
+    assert infer(stack, "fragile", b"stall").status_code == 504
+    wait_for_restart(2)
+    wait_for_catalog(stack, {"vision": "ready", "fragile": "unavailable"})
+    suspended = infer(stack, "fragile", b"suspended")
+    assert suspended.status_code == 503
+    assert suspended.json() == {"detail": "No model instance is ready"}
+    healthy = infer(stack, "vision", b"healthy")
+    assert healthy.status_code == 200
+    assert healthy.content == b"healthy"
+
+    release = sha256(b"fragile@1").hexdigest()
+    assert json.loads(compose("exec", "-T", "worker", "cat", "/state/faults.json")) == {
+        release: 2
+    }
+    assert "Device thread stopped making progress" in compose(
+        "logs", "--no-color", "worker"
+    )

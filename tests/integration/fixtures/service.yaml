@@ -7,6 +7,7 @@ worker_inventory:
 state_db: /state/placement.sqlite3
 observation_seconds: 0.5
 control_timeout_seconds: 2
+request_timeout_seconds: 2
 vlm:
   url: http://vlm:8000
   model_id: test-vlm

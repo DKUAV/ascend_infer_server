@@ -1,8 +1,12 @@
 vision:
   version: "1"
   task: detection
-  profile:
+  profile: &test-profile
     runtime: torch
     resident_bytes: 10
     load_bytes: 10
     service_seconds: 0.1
+fragile:
+  version: "1"
+  task: detection
+  profile: *test-profile

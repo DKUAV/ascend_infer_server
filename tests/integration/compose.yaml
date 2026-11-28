@@ -28,9 +28,25 @@ services:
     <<: *python
     entrypoint: [inference-worker]
     command: [--config, /fixtures/worker.yaml]
+    restart: unless-stopped
     environment:
       PYTHONPATH: /fixtures
     networks: [worker-link]
+    volumes:
+      - ./fixtures:/fixtures:ro
+      - worker-state:/state
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import httpx;
+          state = httpx.get('http://127.0.0.1:8001/internal/state', timeout=1, trust_env=False).raise_for_status().json();
+          assert state['healthy'] and state['models'] and
+          all(model['availability'] == 'ready' for model in state['models'])
+      interval: 1s
+      timeout: 2s
 
   vlm:
     <<: *python
@@ -43,3 +59,4 @@ networks:
 
 volumes:
   placement-state:
+  worker-state:

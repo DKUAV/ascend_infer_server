@@ -1,8 +1,14 @@
 runtime: torch
+watchdog_seconds: 8
+max_reloads: 1
+fault_file: /state/faults.json
 models:
-  vision:
+  vision: &test-model
     version: "1"
     artifact: vision.pt
     sample: warmup.txt
     adapter: vision:load_model
     load_bytes: 10
+  fragile:
+    <<: *test-model
+    artifact: fragile.pt
