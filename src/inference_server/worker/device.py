@@ -13,6 +13,7 @@ from inference_server.worker.contracts import (
     DeviceCleanupError,
     InvalidImage,
     LoadedModel,
+    MemoryAdmissionError,
     MissingModel,
     ModelArtifact,
     Prediction,
@@ -219,6 +220,9 @@ class DeviceWorker:
             slot.model = self.backend.load(artifact)
             self._ensure_capacity(name, workspace)
             slot.model.predict(artifact.sample.read_bytes())
+        except MemoryAdmissionError:
+            self._unload(slot)
+            raise
         except Exception as error:
             slot.failures += 1
             self.logger.exception(
@@ -248,24 +252,32 @@ class DeviceWorker:
         """Reclaim idle on-demand models until an allocation fits the budget."""
         if self.progress:
             self.progress("", False)
-        if self.backend.free_bytes() < extra + self.config.headroom_bytes:
-            self.backend.reclaim_cache()
-        while self.backend.free_bytes() < extra + self.config.headroom_bytes:
-            with self.pending_lock:
-                eligible = [
-                    slot
-                    for key, slot in self.models.items()
-                    if key != name
-                    and slot.residency == "on_demand"
-                    and slot.model is not None
-                    and not self.pending.get(key)
-                ]
-                if not eligible:
-                    raise WorkerError("Insufficient device memory")
-                slot = min(eligible, key=lambda candidate: candidate.last_used)
-                model, slot.model = slot.model, None
-            assert model is not None
-            self._release(model)
+        required = extra + self.config.headroom_bytes
+        try:
+            if self.backend.free_bytes() < required:
+                self.backend.reclaim_cache()
+            while self.backend.free_bytes() < required:
+                with self.pending_lock:
+                    eligible = [
+                        slot
+                        for key, slot in self.models.items()
+                        if key != name
+                        and slot.residency == "on_demand"
+                        and slot.model is not None
+                        and not self.pending.get(key)
+                    ]
+                    if not eligible:
+                        raise MemoryAdmissionError("Insufficient device memory")
+                    slot = min(eligible, key=lambda candidate: candidate.last_used)
+                    model, slot.model = slot.model, None
+                assert model is not None
+                self._release(model)
+        except MemoryAdmissionError:
+            raise
+        except Exception as error:
+            self.fatal = True
+            self.logger.exception("Could not verify device memory admission")
+            raise MemoryAdmissionError("Worker runtime needs restarting") from error
         if self.progress:
             self.progress(name, False)
 

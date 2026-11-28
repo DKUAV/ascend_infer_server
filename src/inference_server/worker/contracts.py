@@ -93,6 +93,10 @@ class MissingModel(WorkerError):
     status = 404
 
 
+class MemoryAdmissionError(WorkerError):
+    """Report failure to reserve space or to inspect device memory safely."""
+
+
 class DeviceCleanupError(WorkerError):
     """Report native resources whose ownership could not be released."""
 

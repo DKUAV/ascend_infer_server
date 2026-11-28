@@ -117,6 +117,108 @@ def test_memory_pressure_preserves_resident_model(worker_config: WorkerConfig) -
         assert client.get("/healthz").status_code == 200
 
 
+def test_post_load_memory_pressure_does_not_exhaust_reloads(
+    worker_config: WorkerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a release retryable when actual allocation temporarily exceeds its profile.
+
+    Parameters
+    ----------
+    worker_config
+        Worker configured to allow no retries after an actual model failure.
+    monkeypatch
+        Simulate the device's larger-than-profiled allocations.
+    """
+    worker_config.max_reloads = 0
+    worker_config.models["a"].workspace_bytes = 20
+    backend = FakeBackend()
+    normal_load = backend.load
+
+    def oversized_load(artifact: ModelArtifact) -> FakeModel:
+        """Allocate more memory than the admission check reserved.
+
+        Parameters
+        ----------
+        artifact
+            Configured model allocation budget.
+
+        Returns
+        -------
+        FakeModel
+            Loaded model with a larger actual footprint.
+        """
+        return normal_load(artifact.model_copy(update={"load_bytes": 80}))
+
+    worker = DeviceWorker(worker_config, lambda: backend)
+    try:
+        worker.set_residency("a", "1", "on_demand")
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "load", oversized_load)
+            for _ in range(2):
+                with pytest.raises(WorkerError):
+                    worker.predict("a", "1", b"image", float("inf"))
+                assert backend.used == 0
+        assert worker.predict("a", "1", b"image", float("inf")).body == b"image"
+        assert backend.loads == ["a", "a", "a"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("operation", ["free_bytes", "reclaim_cache"])
+def test_admission_device_failure_requires_restart(
+    worker_config: WorkerConfig, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Handle a post-load device telemetry fault without charging the release.
+
+    Parameters
+    ----------
+    worker_config
+        Configuration for the fake device and model releases.
+    monkeypatch
+        Inject an exception at the selected runtime operation.
+    operation
+        Device memory operation that fails after loading a model.
+    """
+    backend = FakeBackend()
+    normal_load = backend.load
+
+    def load_then_fail(artifact: ModelArtifact) -> FakeModel:
+        """Fail memory admission after constructing the real fake model handle.
+
+        Parameters
+        ----------
+        artifact
+            Configured model release.
+
+        Returns
+        -------
+        FakeModel
+            Loaded handle that must be released after failed admission.
+        """
+        model = normal_load(artifact)
+        if operation == "reclaim_cache":
+            monkeypatch.setattr(backend, "free_bytes", Mock(return_value=0))
+        monkeypatch.setattr(
+            backend, operation, Mock(side_effect=RuntimeError("device error"))
+        )
+        return model
+
+    monkeypatch.setattr(backend, "load", load_then_fail)
+    worker = DeviceWorker(worker_config, lambda: backend)
+    try:
+        worker.set_residency("a", "1", "on_demand")
+        with pytest.raises(
+            WorkerError, match="Worker runtime needs restarting"
+        ) as error:
+            worker.predict("a", "1", b"image", float("inf"))
+        assert error.value.status == 503
+        assert worker.state()["healthy"] is False
+        assert worker.models["a"].failures == 0
+        assert backend.used == 0
+    finally:
+        worker.close()
+
+
 def test_model_failure_is_isolated(worker_config: WorkerConfig) -> None:
     """Quarantine a failed release and continue serving the other model."""
     worker_config.max_reloads = 0
