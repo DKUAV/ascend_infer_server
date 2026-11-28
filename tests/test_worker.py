@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from time import sleep
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -156,6 +157,63 @@ def test_startup_and_worker_deadline(worker_config: WorkerConfig) -> None:
             headers={"X-Inference-Timeout-Ms": "15"},
         )
     assert response.status_code == 504
+
+
+def test_snapshot_memory_failure_has_no_model_attribution(
+    worker_config: WorkerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a device-wide snapshot failure out of model recovery counters.
+
+    Parameters
+    ----------
+    worker_config
+        Configuration used to warm and run a model before the failure.
+    monkeypatch
+        Instrumentation for the fake model and device memory query.
+    """
+    worker_config.models["a"].residency = "resident"
+    backend = FakeBackend()
+    predict = FakeModel.predict
+    progress: list[tuple[str | None, bool]] = []
+
+    def predict_then_fail_query(model: FakeModel, image: bytes) -> Prediction:
+        """Make the next device snapshot fail after successful inference.
+
+        Parameters
+        ----------
+        model
+            Fake loaded model.
+        image
+            Warmup or inference payload.
+
+        Returns
+        -------
+        Prediction
+            Native result from the fake model.
+        """
+        result = predict(model, image)
+        if image == b"request":
+            monkeypatch.setattr(
+                backend,
+                "free_bytes",
+                Mock(side_effect=RuntimeError("cannot read device memory")),
+            )
+        return result
+
+    monkeypatch.setattr(FakeModel, "predict", predict_then_fail_query)
+    with TestClient(
+        create_worker_app(
+            worker_config,
+            lambda: backend,
+            lambda model, fatal: progress.append((model, fatal)),
+        )
+    ) as client:
+        response = client.post(
+            "/internal/models/a/versions/1/infer", content=b"request"
+        )
+        assert response.content == b"request"
+        assert client.get("/healthz").status_code == 503
+    assert progress[-2:] == [("", False), (None, True)]
 
 
 def test_rejects_residency_without_workspace(worker_config: WorkerConfig) -> None:

@@ -154,6 +154,8 @@ class DeviceWorker:
         """Snapshot model availability and measured device progress."""
         free_bytes = 0
         if not self.fatal:
+            if self.progress:
+                self.progress("", False)
             try:
                 free_bytes = self.backend.free_bytes()
             except Exception:
