@@ -1,0 +1,45 @@
+x-python: &python
+  image: ${COMPOSE_PROJECT_NAME}-services
+  volumes:
+    - ./fixtures:/fixtures:ro
+
+services:
+  nginx:
+    image: nginx:1.28-alpine
+    ports:
+      - "127.0.0.1::8080"
+    volumes:
+      - ../../deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../../deploy/nginx-access.conf:/etc/nginx/inference-access.conf:ro
+    depends_on: [api, vlm]
+
+  api:
+    <<: *python
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.api
+    command: [--config, /fixtures/service.yaml]
+    networks: [default, worker-link]
+    volumes:
+      - ./fixtures:/fixtures:ro
+      - placement-state:/state
+
+  worker:
+    <<: *python
+    entrypoint: [inference-worker]
+    command: [--config, /fixtures/worker.yaml]
+    environment:
+      PYTHONPATH: /fixtures
+    networks: [worker-link]
+
+  vlm:
+    <<: *python
+    entrypoint: [uvicorn]
+    command: [vlm:create_app, --factory, --app-dir, /fixtures, --host, 0.0.0.0]
+
+networks:
+  worker-link:
+    internal: true
+
+volumes:
+  placement-state:

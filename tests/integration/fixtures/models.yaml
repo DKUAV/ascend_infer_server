@@ -1,0 +1,8 @@
+vision:
+  version: "1"
+  task: detection
+  profile:
+    runtime: torch
+    resident_bytes: 10
+    load_bytes: 10
+    service_seconds: 0.1

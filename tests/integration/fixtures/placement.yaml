@@ -1,0 +1,3 @@
+vision:
+  version: "1"
+  worker: worker

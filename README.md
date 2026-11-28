@@ -15,7 +15,7 @@ uv run pytest
 uv build --wheel
 ```
 
-GitHub Actions runs CPU tests and validates Compose. Pull requests and pushes to `main` skip CI when they only change `README.md` or files under `docs/`. Pull requests also build and check the Linux ARM64 gateway and Worker images. Pushes to `main` run the test job only.
+GitHub Actions runs CPU tests and validates Compose. The Docker integration suite sends binary inference requests through Nginx, the gateway, and a Worker with a test model. It also verifies unbuffered SSE from a test VLM upstream. Run it locally with `uv run pytest -q tests/integration/stack.py` after building one wheel under `dist/`, with Docker running. Pull requests and pushes to `main` skip CI when they only change `README.md` or files under `docs/`. Pull requests also build and check the Linux ARM64 gateway and Worker images. Pushes to `main` run the test job only.
 
 To publish images from `main`, run the CI workflow manually with `main` selected. A successful run publishes `ghcr.io/dkuav/ascend_infer_server` and `ghcr.io/dkuav/ascend_infer_server-worker` with a tag such as `0.0.1.dev11-gddf31936fed5`. The tag combines the Hatch VCS version of the wheel shared by both images and the first 12 characters of the selected commit SHA. Both images record the exact wheel version and full commit SHA in their OCI version and revision labels.
 

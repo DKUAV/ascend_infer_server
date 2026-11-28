@@ -1,0 +1,8 @@
+runtime: torch
+models:
+  vision:
+    version: "1"
+    artifact: vision.pt
+    sample: warmup.txt
+    adapter: vision:load_model
+    load_bytes: 10
