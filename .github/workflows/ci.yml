@@ -2,8 +2,11 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore: [README.md, 'docs/**']
   push:
     branches: [main]
+    tags: ['v*']
+    paths-ignore: [README.md, 'docs/**']
   workflow_dispatch:
 
 permissions:
@@ -11,9 +14,17 @@ permissions:
 
 jobs:
   test:
+    if: github.event.deleted != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Check that the Git tag can be used as an image tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]; then
+            printf 'Git tag cannot be used as a Docker tag: %s\n' "$GITHUB_REF_NAME" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -78,17 +89,18 @@ jobs:
             http://127.0.0.1:18000/healthz
           test "$(curl --fail --silent --show-error http://127.0.0.1:18000/v1/models)" = '{"data":[]}'
       - name: Publish tested image to GHCR
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: >-
+          (github.ref == 'refs/heads/main' && github.event_name != 'pull_request') ||
+          (github.event_name == 'push' && github.ref_type == 'tag')
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker tag inference-gateway:ci "$image:sha-$GITHUB_SHA"
-          docker tag inference-gateway:ci "$image:main"
-          docker push "$image:sha-$GITHUB_SHA"
-          docker push "$image:main"
+          docker tag inference-gateway:ci "$image:$IMAGE_TAG"
+          docker push "$image:$IMAGE_TAG"
 
   worker-image:
     needs: test
@@ -118,14 +130,15 @@ jobs:
           docker run --rm inference-worker:ci python3 -c 'import acl'
           docker run --rm inference-worker:ci python3 -c 'import torch_npu'
       - name: Publish the Worker image to GHCR
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: >-
+          (github.ref == 'refs/heads/main' && github.event_name != 'pull_request') ||
+          (github.event_name == 'push' && github.ref_type == 'tag')
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY,,}-worker"
-          docker tag inference-worker:ci "$image:sha-$GITHUB_SHA"
-          docker tag inference-worker:ci "$image:main"
-          docker push "$image:sha-$GITHUB_SHA"
-          docker push "$image:main"
+          docker tag inference-worker:ci "$image:$IMAGE_TAG"
+          docker push "$image:$IMAGE_TAG"
