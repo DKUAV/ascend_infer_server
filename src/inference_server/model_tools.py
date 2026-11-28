@@ -133,7 +133,7 @@ def profile_worker(
             ),
             None,
         )
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         try:
             _disable(client, url)
         except (httpx.HTTPError, ValueError) as cleanup_error:
@@ -201,10 +201,10 @@ def _sample_during(
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(observe)
-        started.wait()
-        if future.done():
-            future.result()
         try:
+            started.wait()
+            if future.done():
+                future.result()
             operation()
         finally:
             stop.set()

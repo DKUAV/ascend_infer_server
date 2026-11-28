@@ -3,7 +3,9 @@
 import json
 import subprocess
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -106,7 +108,9 @@ def test_export_uses_factory_and_preserves_existing_output(
         )
 
 
-@pytest.mark.parametrize("scenario", ["normal", "inference_error", "invalid_telemetry"])
+@pytest.mark.parametrize(
+    "scenario", ["normal", "inference_error", "invalid_telemetry", "interrupted"]
+)
 def test_profile_restores_worker(scenario: str) -> None:
     """Return resource metrics and disable the release after success or failure."""
     policy = "disabled"
@@ -127,6 +131,8 @@ def test_profile_restores_worker(scenario: str) -> None:
         if request.method == "POST":
             if scenario == "inference_error":
                 return httpx.Response(500)
+            if scenario == "interrupted":
+                raise KeyboardInterrupt
             completed += 1
             return httpx.Response(200)
         return httpx.Response(
@@ -161,6 +167,9 @@ def test_profile_restores_worker(scenario: str) -> None:
         elif scenario == "invalid_telemetry":
             with pytest.raises(ValueError, match="do not qualify"):
                 profile_worker(client, "http://worker", "a", "1", b"image", 3, free)
+        elif scenario == "interrupted":
+            with pytest.raises(KeyboardInterrupt):
+                profile_worker(client, "http://worker", "a", "1", b"image", 3, free)
         else:
             metrics = profile_worker(
                 client, "http://worker", "a", "1", b"image", 3, free
@@ -174,3 +183,24 @@ def test_profile_restores_worker(scenario: str) -> None:
             }
     assert policy == "disabled"
     assert disable_attempts == 2
+
+
+def test_interrupted_first_sample_stops_sampler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signal the sampler to stop even if interrupted before the first sample.
+
+    Parameters
+    ----------
+    monkeypatch
+        Interrupt the wait for the sampler's initial observation.
+    """
+    stop, started = Event(), Event()
+    monkeypatch.setattr(started, "wait", Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr(model_tools, "Event", Mock(side_effect=[stop, started]))
+    operation = Mock()
+    # The exhausted sampler terminates the test even if the stop event was missed.
+    with pytest.raises(KeyboardInterrupt):
+        model_tools._sample_during(operation, iter([100]).__next__)
+    assert stop.is_set()
+    operation.assert_not_called()
