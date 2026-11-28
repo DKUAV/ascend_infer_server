@@ -1,11 +1,14 @@
 """Verify that deployment manifests and mixed model discovery agree."""
 
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from inference_server.api import cli
 from inference_server.api.app import create_app
 from inference_server.api.config import GatewayConfig, VlmConfig, load_config
 
@@ -16,6 +19,39 @@ def test_repository_deployment_config_loads() -> None:
     assert len(config.service.worker_inventory) == 7
     assert config.service.vlm is not None
     assert config.service.vlm.model_id == "qwen-vl"
+
+
+def test_gateway_uses_compose_image_as_inventory_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read the deployment image reference in the Gateway's normal launch path.
+
+    Parameters
+    ----------
+    monkeypatch
+        Supply the Compose environment and capture the launch configuration.
+    """
+    manifest = Path("deploy/config/service.yaml")
+    config = load_config(manifest)
+    image = "registry.example/worker:v2"
+    config.service.worker_inventory[
+        "torch-5"
+    ].image_release = "registry.example/torch:v1"
+    make_app = Mock()
+    monkeypatch.setenv("INFERENCE_WORKER_IMAGE_RELEASE", image)
+    monkeypatch.setattr(sys, "argv", ["inference-server", "--config", str(manifest)])
+    monkeypatch.setattr(cli, "load_config", Mock(return_value=config))
+    monkeypatch.setattr(cli, "create_app", make_app)
+    monkeypatch.setattr(cli.uvicorn, "run", Mock())
+
+    cli.main()
+
+    make_app.assert_called_once_with(config)
+    assert config.service.worker_inventory["om-1"].image_release == image
+    assert (
+        config.service.worker_inventory["torch-5"].image_release
+        == "registry.example/torch:v1"
+    )
 
 
 def test_managed_gateway_warms_worker_before_serving(tmp_path: Path) -> None:

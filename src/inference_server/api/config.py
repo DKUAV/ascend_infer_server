@@ -25,6 +25,7 @@ class WorkerCapacity(BaseModel):
     runtime: Runtime
     memory_bytes: int = Field(gt=0)
     headroom_bytes: int = Field(default=0, ge=0)
+    image_release: str | None = Field(default=None, pattern=r"^\S+$")
 
 
 class VlmConfig(BaseModel):
@@ -83,6 +84,7 @@ class ModelRelease(BaseModel):
 
     version: ModelVersion
     task: Annotated[str, Field(min_length=1)]
+    artifact_release: str | None = Field(default=None, pattern=r"^\S+$")
     profile: ModelProfile | None = None
 
 

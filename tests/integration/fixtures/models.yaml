@@ -1,5 +1,6 @@
 vision:
   version: "1"
+  artifact_release: vision-fixture-1
   task: detection
   profile: &test-profile
     runtime: torch
@@ -8,5 +9,6 @@ vision:
     service_seconds: 0.1
 fragile:
   version: "1"
+  artifact_release: fragile-fixture-1
   task: detection
   profile: *test-profile

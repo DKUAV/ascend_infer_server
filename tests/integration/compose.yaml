@@ -1,5 +1,5 @@
 x-python: &python
-  image: ${COMPOSE_PROJECT_NAME}-services
+  image: &fixture-image ${COMPOSE_PROJECT_NAME}-services
   volumes:
     - ./fixtures:/fixtures:ro
 
@@ -20,6 +20,8 @@ services:
       dockerfile: deploy/Dockerfile.api
     command: [--config, /fixtures/service.yaml]
     networks: [default, worker-link]
+    environment:
+      INFERENCE_WORKER_IMAGE_RELEASE: *fixture-image
     volumes:
       - ./fixtures:/fixtures:ro
       - placement-state:/state
@@ -31,6 +33,7 @@ services:
     restart: unless-stopped
     environment:
       PYTHONPATH: /fixtures
+      INFERENCE_WORKER_IMAGE_RELEASE: *fixture-image
     networks: [worker-link]
     volumes:
       - ./fixtures:/fixtures:ro

@@ -34,6 +34,7 @@ class ModelState(BaseModel):
 
     model_id: str
     version: str
+    artifact_release: str | None = None
     availability: Availability
     residency: str
     completed: int = Field(default=0, ge=0)
@@ -76,6 +77,7 @@ class WorkerState(BaseModel):
     """Describe the eligible releases and physical state of a worker."""
 
     runtime: Runtime
+    image_release: str | None = None
     healthy: bool
     free_bytes: int = Field(ge=0)
     models: list[ModelState]
@@ -96,7 +98,7 @@ class Controller:
     """Own one gateway's live routing table and scheduling loop."""
 
     def __init__(self, config: GatewayConfig, client: httpx.AsyncClient) -> None:
-        """Create the controller and identify the current deployment inputs."""
+        """Fingerprint the catalog and worker inventory, including release identities."""
         self.config = config
         self.client = client
         self.profiles = profiles_for(config.models)
@@ -130,6 +132,7 @@ class Controller:
         self.round_robin: dict[str, int] = {}
         self.observations: dict[str, Observation] = {}
         self.previous: dict[Key, tuple[int, float, int]] = {}
+        self.window_matches_releases = True
         self.cooldown: dict[str, float] = {}
         self.window_started = monotonic()
         self.sustained = 0
@@ -156,11 +159,17 @@ class Controller:
                 best = self.store.best(self.deployment)
                 if best is not None:
                     self.config.validate_placement(best)
-                    if fits(
-                        best, self.profiles, self.inventory
-                    ) and await self.reconcile(best):
-                        await self._activate(best, "restored best verified placement")
-                        return
+                    if (
+                        fits(best, self.profiles, self.inventory)
+                        and self._matches_release_identity(best)
+                        and await self.reconcile(best)
+                    ):
+                        await self.refresh()
+                        if self._matches_release_identity(best, require_ready=True):
+                            await self._activate(
+                                best, "restored best verified placement"
+                            )
+                            return
             except (ValueError, sqlite3.Error):
                 self.logger.exception("Could not restore the best placement")
             self.logger.warning("Starting from the initial placement")
@@ -180,6 +189,7 @@ class Controller:
             for name, state in zip(names, results, strict=True)
             if state is not None
         }
+        self._note_release_observation()
 
     async def run(self) -> None:
         """Reconcile readiness and evaluate stable observation windows."""
@@ -331,6 +341,8 @@ class Controller:
         duration = max(now - self.window_started, 0.001)
         self.window_started = now
         observed, self.observations = self.observations, {}
+        matched_window = self.window_matches_releases
+        self.window_matches_releases = self._matches_release_identity(self.plan)
         demand = {}
         cold_starts: dict[str, int] = {}
         actual = self._reported_models()
@@ -393,6 +405,8 @@ class Controller:
                 and enough_memory
                 and planned.keys() <= previous.keys() & actual.keys()
                 and all(actual[key].follows(policy) for key, policy in planned.items())
+                and matched_window
+                and self.window_matches_releases
             ):
                 await asyncio.to_thread(
                     self.store.evaluate,
@@ -476,6 +490,7 @@ class Controller:
         self.previous = {
             key: model.counters for key, model in self._reported_models().items()
         }
+        self.window_matches_releases = self._matches_release_identity(plan)
         self.window_started = monotonic()
 
     def _reported_models(self) -> dict[Key, ModelState]:
@@ -486,6 +501,45 @@ class Controller:
             if state.healthy
             for model in state.models
         }
+
+    def _note_release_observation(self) -> None:
+        """Exclude a window once its planned release identities stop matching."""
+        if self.window_matches_releases:
+            self.window_matches_releases = self._matches_release_identity(self.plan)
+
+    def _matches_release_identity(
+        self, plan: Plan, *, require_ready: bool = False
+    ) -> bool:
+        """Check the release reported by each planned instance before trusting scores.
+
+        Parameters
+        ----------
+        plan
+            Placement whose workers and artifacts must match the catalog and inventory.
+        require_ready
+            Also require the reported residency and readiness to satisfy the plan.
+
+        Returns
+        -------
+        bool
+            Whether all planned instances have matching, known release identifiers.
+        """
+        actual = self._reported_models()
+        for name, placement in plan.items():
+            artifact = self.config.models[name].artifact_release
+            for worker in placement.workers:
+                key = (name, placement.version, worker)
+                image = self.inventory[worker].image_release
+                if (
+                    key not in actual
+                    or not image
+                    or not artifact
+                    or self.states[worker].image_release != image
+                    or actual[key].artifact_release != artifact
+                    or (require_ready and not actual[key].follows(placement.residency))
+                ):
+                    return False
+        return True
 
     def _availability(self, name: str, version: str, worker: str) -> Availability:
         """Read readiness of one version without doing I/O on the request path."""
@@ -544,8 +598,10 @@ class Controller:
         reported = await self._status(worker)
         if reported is None:
             self.states.pop(worker, None)
+            self._note_release_observation()
             return False
         self.states[worker] = reported
+        self._note_release_observation()
         if not reported.healthy:
             return False
         for item in reported.models:

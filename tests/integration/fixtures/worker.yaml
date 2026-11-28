@@ -6,9 +6,11 @@ models:
   vision: &test-model
     version: "1"
     artifact: vision.pt
+    artifact_release: vision-fixture-1
     sample: warmup.txt
     adapter: vision:load_model
     load_bytes: 10
   fragile:
     <<: *test-model
     artifact: fragile.pt
+    artifact_release: fragile-fixture-1

@@ -18,6 +18,7 @@ class ModelArtifact(BaseModel):
 
     version: Identifier
     artifact: Path
+    artifact_release: str | None = Field(default=None, pattern=r"^\S+$")
     sample: Path
     adapter: str
     load_bytes: int = Field(gt=0)
@@ -32,6 +33,7 @@ class WorkerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     runtime: Runtime
+    image_release: str | None = Field(default=None, pattern=r"^\S+$")
     device: int = Field(default=0, ge=0)
     queue_size: int = Field(default=8, gt=0)
     headroom_bytes: int = Field(default=0, ge=0)

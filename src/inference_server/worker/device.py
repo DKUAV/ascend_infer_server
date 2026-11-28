@@ -174,6 +174,7 @@ class DeviceWorker:
                 {
                     "model_id": name,
                     "version": slot.artifact.version,
+                    "artifact_release": slot.artifact.artifact_release,
                     "availability": availability,
                     "residency": slot.residency,
                     "completed": slot.completed,
@@ -183,6 +184,7 @@ class DeviceWorker:
             )
         return {
             "runtime": self.config.runtime,
+            "image_release": self.config.image_release,
             "healthy": not self.fatal,
             "free_bytes": free_bytes,
             "headroom_bytes": self.config.headroom_bytes,

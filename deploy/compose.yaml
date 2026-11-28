@@ -1,5 +1,5 @@
 x-worker: &worker
-  image: ${WORKER_IMAGE:?Set WORKER_IMAGE to the selected Worker image reference}
+  image: &worker-image ${WORKER_IMAGE:?Set WORKER_IMAGE to the selected Worker image reference}
   platform: linux/arm64
   runtime: ascend
   restart: unless-stopped
@@ -7,6 +7,7 @@ x-worker: &worker
   environment: &worker-env
     SSH_MODE: disabled
     PYTHONPATH: /adapters
+    INFERENCE_WORKER_IMAGE_RELEASE: *worker-image
   command: [inference-worker, --config, /etc/inference-server/worker-om.yaml]
   healthcheck:
     test: [CMD, python3, -c, "import httpx; httpx.get('http://127.0.0.1:8001/healthz', timeout=2, trust_env=False).raise_for_status()"]
@@ -35,6 +36,8 @@ services:
     platform: linux/arm64
     restart: unless-stopped
     networks: [default, worker-link]
+    environment:
+      INFERENCE_WORKER_IMAGE_RELEASE: *worker-image
     volumes:
       - *config-mount
       - placement-state:/state

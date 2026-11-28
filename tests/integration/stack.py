@@ -186,6 +186,34 @@ def test_worker_health_probe_uses_loopback(compose: Callable[..., str]) -> None:
     )
 
 
+@pytest.mark.usefixtures("stack")
+def test_worker_reports_release_identity(compose: Callable[..., str]) -> None:
+    """Check that the launched Worker reports the Compose image and catalog artifacts.
+
+    Parameters
+    ----------
+    compose
+        Runner for the isolated test project with a ready Worker.
+    """
+    services = json.loads(compose("config", "--format", "json"))["services"]
+    state = json.loads(
+        compose(
+            "exec",
+            "-T",
+            "worker",
+            "python",
+            "-c",
+            "import httpx; print(httpx.get('http://127.0.0.1:8001/internal/state', "
+            "trust_env=False).raise_for_status().text)",
+        )
+    )
+    assert state["image_release"] == services["worker"]["image"]
+    releases = {
+        model["model_id"]: model["artifact_release"] for model in state["models"]
+    }
+    assert releases["vision"] == "vision-fixture-1"
+
+
 def test_chat_streaming(stack: httpx.Client) -> None:
     """Receive the first event through Nginx before the upstream finishes.
 

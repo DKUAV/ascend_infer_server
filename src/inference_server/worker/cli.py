@@ -1,6 +1,7 @@
 """Run an OM or TorchNPU worker from a versioned model manifest."""
 
 import argparse
+from os import getenv
 from pathlib import Path
 
 import yaml
@@ -19,6 +20,9 @@ def main() -> None:
     try:
         config = WorkerConfig.model_validate(
             yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        )
+        config.image_release = (
+            getenv("INFERENCE_WORKER_IMAGE_RELEASE") or config.image_release
         )
         for artifact in config.models.values():
             artifact.artifact = args.config.parent / artifact.artifact

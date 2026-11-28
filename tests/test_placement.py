@@ -28,12 +28,16 @@ from inference_server.placement.planner import (
 )
 from inference_server.placement.store import PlanStore
 
+ARTIFACT_RELEASE = "test-artifact-1"
+IMAGE_RELEASE = "registry.example/worker:v1"
+
 
 def release(memory: int = 40) -> ModelRelease:
     """Build an OM release with a reproducible resource footprint."""
     return ModelRelease(
         version="1",
         task="detection",
+        artifact_release=ARTIFACT_RELEASE,
         profile=ModelProfile(
             runtime="om",
             resident_bytes=memory,
@@ -179,6 +183,8 @@ class Cluster:
         self.fail_right = False
         self.missing: set[str] = set()
         self.cold_starts: dict[str, int] = {}
+        self.artifacts: dict[str, str | None] = {}
+        self.images: dict[str, str | None] = {}
         self.controls: list[tuple[str, str]] = []
 
     def http(self, request: httpx.Request) -> httpx.Response:
@@ -198,12 +204,16 @@ class Cluster:
             200,
             json={
                 "runtime": "om",
+                "image_release": self.images.get(worker, IMAGE_RELEASE),
                 "healthy": True,
                 "free_bytes": 60,
                 "models": [
                     {
                         "model_id": "a",
                         "version": "1",
+                        "artifact_release": self.artifacts.get(
+                            worker, ARTIFACT_RELEASE
+                        ),
                         "residency": policy,
                         "availability": {
                             "resident": "ready",
@@ -227,7 +237,11 @@ def config(tmp_path: Path) -> GatewayConfig:
             {
                 "workers": {name: f"http://{name}" for name in ("left", "right")},
                 "worker_inventory": {
-                    name: {"runtime": "om", "memory_bytes": 100}
+                    name: {
+                        "runtime": "om",
+                        "memory_bytes": 100,
+                        "image_release": IMAGE_RELEASE,
+                    }
                     for name in ("left", "right")
                 },
                 "state_db": tmp_path / "state.sqlite3",
@@ -358,33 +372,185 @@ def test_best_startup_reconciles_or_falls_back(
     asyncio.run(scenario())
 
 
-def test_best_requires_every_planned_replica(config: GatewayConfig) -> None:
+@pytest.mark.parametrize(
+    "change",
+    [
+        "artifact",
+        "image",
+        "stale_artifact",
+        "stale_image",
+        "missing_artifact",
+        "missing_image",
+    ],
+)
+def test_best_falls_back_when_release_identity_cannot_be_verified(
+    config: GatewayConfig, change: str
+) -> None:
+    """Reject stored scores when declarations change or a worker cannot match them.
+
+    Parameters
+    ----------
+    config
+        Managed deployment with two eligible workers and a persistent store.
+    change
+        Declared or reported release identity to change before restarting.
+    """
+
+    async def scenario() -> None:
+        """Save a best plan on the other card and restart with the selected change."""
+        cluster = Cluster()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(cluster.http)
+        ) as client:
+            original = Controller(config, client)
+            await original.start()
+            assert await original.apply(
+                Change("a", Placement(version="1", worker="right"), "tested move")
+            )
+            original.store.evaluate(original.revision, "verified traffic", (0, 0.5, 0))
+
+            if change == "artifact":
+                config.models["a"].artifact_release = "test-artifact-2"
+                cluster.artifacts = dict.fromkeys(cluster.residency, "test-artifact-2")
+            elif change == "image":
+                config.service.worker_inventory[
+                    "right"
+                ].image_release = "registry.example/worker:v2"
+                cluster.images["right"] = "registry.example/worker:v2"
+            elif change.endswith("artifact"):
+                cluster.artifacts["right"] = (
+                    None if change.startswith("missing") else "test-artifact-2"
+                )
+            else:
+                cluster.images["right"] = (
+                    None
+                    if change.startswith("missing")
+                    else "registry.example/worker:v2"
+                )
+            cluster.residency = {"left": "disabled", "right": "disabled"}
+            cluster.controls.clear()
+            config.service.startup_plan = "best"
+
+            restored = Controller(config, client)
+            assert (restored.deployment != original.deployment) == (
+                change in {"artifact", "image"}
+            )
+            await restored.start()
+            assert restored.acquire("a") == ("a", "1", "left")
+            assert ("right", "resident") not in cluster.controls
+
+    asyncio.run(scenario())
+
+
+def test_best_rechecks_all_release_identities_after_warmup(
+    config: GatewayConfig,
+) -> None:
+    """Recheck a replica that was already ready while another replica warmed.
+
+    Parameters
+    ----------
+    config
+        Managed deployment with two eligible workers and a persistent store.
+    """
+
+    async def scenario() -> None:
+        """Change the first worker's release while restoring the second worker."""
+        cluster = Cluster()
+        restoring = False
+
+        def http(request: httpx.Request) -> httpx.Response:
+            """Change the image identity of the already warm replica during recovery.
+
+            Parameters
+            ----------
+            request
+                Worker status or residency request.
+
+            Returns
+            -------
+            httpx.Response
+                Response from the simulated worker cluster.
+            """
+            if restoring and request.method == "PUT" and request.url.host == "right":
+                cluster.images["left"] = "registry.example/worker:v2"
+            return cluster.http(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
+            original = Controller(config, client)
+            await original.start()
+            assert await original.apply(
+                Change(
+                    "a",
+                    Placement(version="1", worker="left", replicas=("right",)),
+                    "tested replica",
+                )
+            )
+            original.store.evaluate(original.revision, "verified traffic", (0, 0.5, 0))
+            cluster.residency["right"] = "disabled"
+            config.service.startup_plan = "best"
+            restoring = True
+
+            restored = Controller(config, client)
+            await restored.start()
+            assert restored.plan == config.placement
+            assert cluster.residency["right"] == "disabled"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "unverified", ["warmup", "artifact", "image", "window", "legacy"]
+)
+def test_best_requires_every_planned_replica(
+    config: GatewayConfig, unverified: str
+) -> None:
     """Record a verified plan only when every planned replica is available.
 
     Parameters
     ----------
     config
         Gateway with two eligible workers and a persistent score store.
+    unverified
+        Condition that prevents the second replica's verification.
     """
     config.placement["a"].replicas = ("right",)
+    if unverified == "legacy":
+        config.models["a"].artifact_release = None
 
     async def scenario() -> None:
         """Recover the second replica between two otherwise comparable windows."""
         cluster = Cluster()
-        cluster.fail_right = True
+        cluster.fail_right = unverified == "warmup"
+        if unverified == "artifact":
+            cluster.artifacts["right"] = None
+        if unverified == "image":
+            cluster.images["right"] = "registry.example/worker:v2"
+        if unverified == "legacy":
+            cluster.artifacts = dict.fromkeys(cluster.residency)
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(cluster.http)
         ) as client:
             controller = Controller(config, client)
             await controller.start()
             assert controller.availability("a") == "ready"
+            if unverified == "window":
+                cluster.images["right"] = "registry.example/worker:v2"
+                await controller.refresh()
+                cluster.images.clear()
+                await controller.refresh()
             for _ in range(3):
                 controller.observe("a", 0.3, True, 100)
             await controller.evaluate()
             assert controller.store.best(controller.deployment) is None
+            if unverified == "legacy":
+                return
 
             cluster.fail_right = False
+            cluster.artifacts.clear()
+            cluster.images.clear()
+            await controller.refresh()
             assert await controller.reconcile(controller.plan)
+            await controller.evaluate()
             for _ in range(3):
                 controller.observe("a", 0.3, True, 100)
             await controller.evaluate()
