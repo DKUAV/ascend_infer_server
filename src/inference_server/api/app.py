@@ -174,12 +174,25 @@ def create_app(
         )
         if content_type not in {"image/jpeg", "image/png"}:
             raise HTTPException(status_code=415, detail="Expected a JPEG or PNG image")
-        image = await request.body()
+        controller = cast(Controller | None, request.state.controller)
+        profile = config.models[model_id].profile
+        total_budget = (
+            min(timeout, profile.deadline_seconds)
+            if profile and profile.deadline_seconds
+            else timeout
+        )
+        deadline = started + total_budget
+        try:
+            async with asyncio.timeout(max(0, deadline - monotonic())):
+                image = await request.body()
+        except TimeoutError as error:
+            if controller is not None:
+                controller.observe(model_id, monotonic() - started, False, 0)
+            raise HTTPException(504, "Request deadline exceeded") from error
         if not image:
             raise HTTPException(status_code=400, detail="Image body is empty")
 
         client = cast(httpx.AsyncClient, request.state.worker_client)
-        controller = cast(Controller | None, request.state.controller)
         revision = controller.revision if controller is not None else None
         key = (model_id, assignment.version, assignment.worker)
         if controller is not None:
@@ -193,13 +206,7 @@ def create_app(
         _, version, worker_name = key
         base = str(config.service.workers[worker_name]).rstrip("/")
         endpoint = f"{base}/internal/models/{model_id}/versions/{version}/infer"
-        profile = config.models[model_id].profile
-        total_budget = (
-            min(timeout, profile.deadline_seconds)
-            if profile and profile.deadline_seconds
-            else timeout
-        )
-        remaining = total_budget - (monotonic() - started)
+        remaining = deadline - monotonic()
         successful = False
         wait_seconds = 0.0
         try:

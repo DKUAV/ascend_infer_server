@@ -89,25 +89,25 @@ def create_worker_app(
         if timeout_ms <= 0:
             raise HTTPException(504, "Request deadline exceeded")
         deadline = monotonic() + timeout_ms / 1000
-        image = await request.body()
-        if not image:
-            raise HTTPException(400, "Image body is empty")
-        queued = monotonic()
-
-        def predict() -> Response:
-            """Call the model on the device thread and encode its native response."""
-            wait_ms = (monotonic() - queued) * 1000
-            result = worker.predict(name, version, image, deadline)
-            return Response(
-                result.body,
-                headers={
-                    "Content-Type": result.content_type,
-                    "X-Worker-Queue-Ms": f"{wait_ms:.3f}",
-                },
-            )
-
         try:
             async with asyncio.timeout(max(0, deadline - monotonic())):
+                image = await request.body()
+                if not image:
+                    raise HTTPException(400, "Image body is empty")
+                queued = monotonic()
+
+                def predict() -> Response:
+                    """Call the model on the device thread and encode its native response."""
+                    wait_ms = (monotonic() - queued) * 1000
+                    result = worker.predict(name, version, image, deadline)
+                    return Response(
+                        result.body,
+                        headers={
+                            "Content-Type": result.content_type,
+                            "X-Worker-Queue-Ms": f"{wait_ms:.3f}",
+                        },
+                    )
+
                 return await _submit(request, name, predict)
         except TimeoutError as error:
             raise HTTPException(504, "Request deadline exceeded") from error

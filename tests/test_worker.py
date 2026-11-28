@@ -1,12 +1,18 @@
 """Test worker residency and failure handling without an Ascend device."""
 
+import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
 from time import sleep
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.types import Receive, Scope, Send
 
+from inference_server.api.app import create_app
+from inference_server.api.config import GatewayConfig, ModelProfile
 from inference_server.worker.app import create_worker_app
 from inference_server.worker.contracts import (
     ModelArtifact,
@@ -259,6 +265,72 @@ def test_startup_and_worker_deadline(worker_config: WorkerConfig) -> None:
             headers={"X-Inference-Timeout-Ms": "15"},
         )
     assert response.status_code == 504
+
+
+@pytest.mark.parametrize("budget", ["gateway", "model", "worker"])
+def test_incomplete_upload_expires_within_request_budget(
+    gateway_config: GatewayConfig, worker_config: WorkerConfig, budget: str
+) -> None:
+    """Send an incomplete request directly to the application and expect a 504.
+
+    Parameters
+    ----------
+    gateway_config
+        Static gateway configuration with one published image model.
+    worker_config
+        Configuration for the fake device worker.
+    budget
+        Deadline source to exercise before inference admission.
+    """
+    headers = {"Content-Type": "image/png", "X-Inference-Timeout-Ms": "25"}
+    if budget == "worker":
+        app = create_worker_app(worker_config, FakeBackend)
+        path = "/internal/models/a/versions/1/infer"
+    else:
+        gateway_config.service.request_timeout_seconds = (
+            0.025 if budget == "gateway" else 5
+        )
+        if budget == "model":
+            gateway_config.models["helmet"].profile = ModelProfile(
+                runtime="om",
+                resident_bytes=1,
+                load_bytes=1,
+                service_seconds=0.01,
+                deadline_seconds=0.025,
+            )
+        app = create_app(gateway_config)
+        path = "/v1/vision/helmet/infer"
+
+    async def partial_upload() -> AsyncIterator[bytes]:
+        """Start sending bytes and wait indefinitely before finishing the body."""
+        yield b"partial image"
+        await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        """Send the streaming request within the application's real lifespan."""
+        observer = Mock()
+        async with app.router.lifespan_context(app) as state:
+
+            async def with_state(scope: Scope, receive: Receive, send: Send) -> None:
+                """Pass lifespan state to the HTTP request as the server would."""
+                scope["state"] = dict(state or {})
+                if budget == "model":
+                    scope["state"]["controller"] = observer
+                await app(scope, receive, send)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=with_state), base_url="http://test"
+            ) as client:
+                response = await asyncio.wait_for(
+                    client.post(path, headers=headers, content=partial_upload()),
+                    timeout=1,
+                )
+                assert response.status_code == 504
+                if budget == "model":
+                    observer.observe.assert_called_once()
+                    assert observer.observe.call_args.args[2:] == (False, 0)
+
+    asyncio.run(scenario())
 
 
 def test_snapshot_memory_failure_has_no_model_attribution(
