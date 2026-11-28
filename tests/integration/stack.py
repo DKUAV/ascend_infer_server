@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import yaml
 
 
 @pytest.fixture(scope="module")
@@ -158,6 +159,31 @@ def test_vision_round_trip(stack: httpx.Client) -> None:
     assert response.headers["content-type"] == "application/octet-stream"
     assert response.content == image
     assert stack.get("/internal/state").status_code == 404
+
+
+@pytest.mark.usefixtures("stack")
+def test_worker_health_probe_uses_loopback(compose: Callable[..., str]) -> None:
+    """Run the production probe with a deliberately unusable HTTP proxy.
+
+    Parameters
+    ----------
+    compose
+        Runner for the isolated test project with a ready Worker.
+    """
+    deployment = Path(__file__).resolve().parents[2] / "deploy" / "compose.yaml"
+    config = yaml.safe_load(deployment.read_text(encoding="utf-8"))
+    mode, *probe = config["x-worker"]["healthcheck"]["test"]
+    assert mode == "CMD"
+    compose(
+        "exec",
+        "-T",
+        "-e",
+        "http_proxy=http://127.0.0.1:1",
+        "-e",
+        "no_proxy=",
+        "worker",
+        *probe,
+    )
 
 
 def test_chat_streaming(stack: httpx.Client) -> None:
