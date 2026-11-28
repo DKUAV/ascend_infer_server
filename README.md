@@ -21,6 +21,8 @@ To publish images from `main`, run the CI workflow manually with `main` selected
 
 Push a Docker-compatible Git version tag beginning with `v`, such as `v0.1.0` or `v0.1.0-rc.1`, to publish both images with the same tag. Version tags trigger CI even for a documentation-only commit. Qualify the Ascend runtimes separately on the internal 910B2 host.
 
+Both images must pass their checks before either image is pushed to GHCR. Use a tag after the whole workflow succeeds.
+
 ## Run the gateway
 
 Create three YAML files in the same directory. This example configures the model `helmet-det` on `worker-1`.
