@@ -1,12 +1,12 @@
 """Serialize model residency and requests on one device."""
 
-import logging
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
 
+from inference_server.logger import logger
 from inference_server.worker.contracts import (
     Backend,
     DeadlineExceeded,
@@ -51,7 +51,6 @@ class DeviceWorker:
         }
         self.pending: dict[str, int] = {}
         self.pending_lock = Lock()
-        self.logger = logging.getLogger(__name__)
         self.fatal = False
         self.progress: Callable[[str | None, bool], None] | None = None
         self.snapshot = self.state()
@@ -69,8 +68,8 @@ class DeviceWorker:
             try:
                 self.set_residency(name, slot.artifact.version, slot.artifact.residency)
             except WorkerError:
-                self.logger.exception(
-                    "Could not initialize %s@%s", name, slot.artifact.version
+                logger.exception(
+                    "Could not initialize {}@{}", name, slot.artifact.version
                 )
             if self.fatal:
                 if progress:
@@ -97,6 +96,7 @@ class DeviceWorker:
     def set_residency(self, name: str, version: str, policy: Residency) -> None:
         """Warm, enable, or retire a model version on this card."""
         slot = self._slot(name, version)
+        previous = slot.residency
         if policy == "disabled":
             with self.pending_lock:
                 if self.pending.get(name):
@@ -116,11 +116,47 @@ class DeviceWorker:
             slot.residency = policy
         else:
             slot.residency = policy
+        if previous != policy:
+            logger.info(
+                "Residency model={} version={} from={} to={}",
+                name,
+                version,
+                previous,
+                policy,
+            )
 
     def predict(
-        self, name: str, version: str, image: bytes, deadline: float
+        self,
+        name: str,
+        version: str,
+        image: bytes,
+        deadline: float,
+        *,
+        request_id: str = "-",
     ) -> Prediction:
-        """Run inference with deadline and device-memory admission."""
+        """Run inference with deadline and device-memory admission.
+
+        Parameters
+        ----------
+        name, version
+            Requested model release.
+        image
+            Encoded input image.
+        deadline
+            Absolute monotonic time limit for admission.
+        request_id
+            Correlation ID supplied by the HTTP handler.
+
+        Returns
+        -------
+        Prediction
+            Encoded output from the model.
+
+        Raises
+        ------
+        WorkerError
+            The request could not be admitted or executed.
+        """
         self._check_deadline(deadline)
         slot = self._slot(name, version)
         if slot.residency == "disabled":
@@ -142,13 +178,22 @@ class DeviceWorker:
             raise
         except Exception as error:
             slot.failures += 1
-            self.logger.exception("Inference failed for %s@%s", name, version)
+            logger.exception(
+                "Inference failed for {}@{} request_id={}", name, version, request_id
+            )
             self._unload(slot)
             raise WorkerError("Model execution failed") from error
         slot.failures = 0
         slot.last_used = monotonic()
         slot.completed += 1
         slot.execution_seconds += slot.last_used - started
+        logger.debug(
+            "Executed request_id={} model={} version={} execution_ms={:.1f}",
+            request_id,
+            name,
+            version,
+            (slot.last_used - started) * 1000,
+        )
         return prediction
 
     def state(self) -> dict[str, object]:
@@ -159,9 +204,9 @@ class DeviceWorker:
                 self.progress("", False)
             try:
                 free_bytes = self.backend.free_bytes()
-            except Exception:
+            except Exception:  # noqa: BLE001 - Driver failures mark the device unhealthy.
                 self.fatal = True
-                self.logger.exception("Could not read device memory")
+                logger.exception("Could not read device memory")
         entries = []
         for name, slot in self.models.items():
             availability = "unavailable"
@@ -214,6 +259,7 @@ class DeviceWorker:
         if slot.failures > self.config.max_reloads:
             raise WorkerError("Model recovery attempts exhausted")
         artifact = slot.artifact
+        started = monotonic()
         resident_bytes = artifact.resident_bytes or artifact.load_bytes
         self._ensure_capacity(
             name, max(artifact.load_bytes, resident_bytes + workspace)
@@ -227,14 +273,18 @@ class DeviceWorker:
             raise
         except Exception as error:
             slot.failures += 1
-            self.logger.exception(
-                "Warmup failed for %s@%s", name, slot.artifact.version
-            )
+            logger.exception("Warmup failed for {}@{}", name, slot.artifact.version)
             if isinstance(error, DeviceCleanupError):
                 self.fatal = True
             self._unload(slot)
             raise WorkerError("Model load or warmup failed") from error
         slot.last_used = monotonic()
+        logger.info(
+            "Model warmed model={} version={} elapsed_ms={:.1f}",
+            name,
+            artifact.version,
+            (slot.last_used - started) * 1000,
+        )
 
     def _resident_workspace(self, workspace: int) -> int:
         """Preserve room for the largest workspace among pinned models."""
@@ -261,7 +311,7 @@ class DeviceWorker:
             while self.backend.free_bytes() < required:
                 with self.pending_lock:
                     eligible = [
-                        slot
+                        (key, slot)
                         for key, slot in self.models.items()
                         if key != name
                         and slot.residency == "on_demand"
@@ -270,15 +320,22 @@ class DeviceWorker:
                     ]
                     if not eligible:
                         raise MemoryAdmissionError("Insufficient device memory")
-                    slot = min(eligible, key=lambda candidate: candidate.last_used)
+                    evicted, slot = min(eligible, key=lambda item: item[1].last_used)
                     model, slot.model = slot.model, None
                 assert model is not None
                 self._release(model)
+                logger.info(
+                    "Evicted model={} version={} for={} required_bytes={:d}",
+                    evicted,
+                    slot.artifact.version,
+                    name,
+                    required,
+                )
         except MemoryAdmissionError:
             raise
         except Exception as error:
             self.fatal = True
-            self.logger.exception("Could not verify device memory admission")
+            logger.exception("Could not verify device memory admission")
             raise MemoryAdmissionError("Worker runtime needs restarting") from error
         if self.progress:
             self.progress(name, False)
@@ -295,7 +352,7 @@ class DeviceWorker:
             model.close()
         except Exception as error:
             self.fatal = True
-            self.logger.exception("Could not release device resources")
+            logger.exception("Could not release device resources")
             raise WorkerError("Worker runtime needs restarting") from error
 
     @staticmethod

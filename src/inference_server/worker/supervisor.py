@@ -1,10 +1,10 @@
 """Supervise a device process independently of native execution stalls."""
 
 import json
-import logging
 import multiprocessing
 import signal
 from hashlib import sha256
+from os import getenv
 from pathlib import Path
 from time import monotonic
 from types import FrameType
@@ -13,6 +13,7 @@ from typing import Any
 import uvicorn
 from pydantic import TypeAdapter
 
+from inference_server.logger import configure_logging, logger
 from inference_server.worker.app import create_worker_app
 from inference_server.worker.contracts import WorkerConfig
 from inference_server.worker.runtimes import AscendBackend, TorchBackend
@@ -31,9 +32,8 @@ def supervise(config: WorkerConfig, host: str, port: int) -> int:
         if faults.get(versions[name], 0) <= config.max_reloads
     }
     config = config.model_copy(update={"models": eligible})
-    logger = logging.getLogger(__name__)
     for name in versions.keys() - eligible.keys():
-        logger.error("Suspended repeatedly failing model %s", name)
+        logger.error("Suspended repeatedly failing model {}", name)
 
     context = multiprocessing.get_context("spawn")
     activity = context.Value("d", monotonic(), lock=False)
@@ -42,6 +42,12 @@ def supervise(config: WorkerConfig, host: str, port: int) -> int:
         target=_serve, args=(config, host, port, activity, model_tag, versions)
     )
     child.start()
+    logger.info(
+        "Started worker pid={} runtime={} visible_devices={}",
+        child.pid,
+        config.runtime,
+        getenv("ASCEND_VISIBLE_DEVICES", "unset"),
+    )
     stopping = False
     fatal_tag: bytes | None = None
 
@@ -73,6 +79,7 @@ def supervise(config: WorkerConfig, host: str, port: int) -> int:
         signal.signal(signal.SIGTERM, previous)
 
     if stopping:
+        logger.info("Stopped worker pid={}", child.pid)
         return 0
     tag = (fatal_tag if fatal_tag is not None else model_tag.value).decode("ascii")
     if tag in versions.values() and config.fault_file is not None:
@@ -80,6 +87,7 @@ def supervise(config: WorkerConfig, host: str, port: int) -> int:
         scratch = config.fault_file.with_suffix(".tmp")
         scratch.write_text(json.dumps(faults), encoding="utf-8")
         scratch.replace(config.fault_file)
+    logger.error("Worker exited pid={} exitcode={}", child.pid, child.exitcode)
     return child.exitcode or 1
 
 
@@ -106,6 +114,15 @@ def _serve(
             model_tag.value = versions.get(model, "").encode("ascii")
             activity.value = monotonic()
 
+    configure_logging("worker")
+    logger.info(
+        "Starting device runtime={} device={:d} visible_devices={} models={:d} queue_size={:d}",
+        config.runtime,
+        config.device,
+        getenv("ASCEND_VISIBLE_DEVICES", "unset"),
+        len(config.models),
+        config.queue_size,
+    )
     backend = AscendBackend if config.runtime == "om" else TorchBackend
     uvicorn.run(
         create_worker_app(config, lambda: backend(config.device), progress),

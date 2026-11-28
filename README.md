@@ -81,3 +81,17 @@ docker compose -f deploy/compose.yaml up -d
 ```
 
 Verify model outputs against the reference images, measure cold and resident timings under mixed load, and check watchdog recovery on the target server. The [service design](docs/inference-service-design.md#implementation-and-verification-sequence) lists the acceptance cases.
+
+## Application logs
+
+Follow the gateway and card 5 together with `docker compose -f deploy/compose.yaml logs -f api torch-5`. Each vision inference response handled by the gateway includes an `X-Request-ID` on success and on handled errors. Search for `request_id=<value>` in both services to find the routed model version, worker, HTTP status, and elapsed time. Callers may supply an ID of 1–64 ASCII letters, digits, dots, underscores, or hyphens. The gateway generates an ID for missing or invalid values.
+
+Compose writes application logs to stderr at `INFO` and to each service's persistent `/state/logs` directory at `DEBUG`. The files are `gateway.log` for the API, and `worker.log` and `supervisor.log` for each worker service. Loguru rotates each file at 10 MiB and keeps five ZIP archives. For example, use `docker compose -f deploy/compose.yaml exec torch-5 tail -n 100 /state/logs/worker.log` to inspect card 5. Set `INFERENCE_CONSOLE_LOG_LEVEL` and `INFERENCE_FILE_LOG_LEVEL` independently to change verbosity. For standalone processes, set `INFERENCE_LOG_DIR` to enable file output.
+
+The console uses Minifly's colored `minimal` layout by default. Set `INFERENCE_CONSOLE_LOG_FORMAT=compact` for the pipe-delimited layout. The same event appears as follows in the two console layouts and in the plain UTF-8 file.
+
+```text
+12:34:56 [WARN] [worker] Model unavailable (device.py:42)
+12:34:56 | WARNING  | [worker] device.py:42 - Model unavailable
+2026-11-28 12:34:56.789 | WARNING  | inference-server:worker | inference_server.worker.device:predict:42 - Model unavailable
+```

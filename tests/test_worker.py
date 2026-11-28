@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
 from time import sleep
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from starlette.types import Receive, Scope, Send
 
 from inference_server.api.app import create_app
 from inference_server.api.config import GatewayConfig, ModelProfile
+from inference_server.logger import logger
 from inference_server.worker.app import create_worker_app
 from inference_server.worker.contracts import (
     ModelArtifact,
@@ -265,6 +267,87 @@ def test_startup_and_worker_deadline(worker_config: WorkerConfig) -> None:
             headers={"X-Inference-Timeout-Ms": "15"},
         )
     assert response.status_code == 504
+
+
+@pytest.mark.parametrize(
+    ("supplied", "payload", "status"),
+    [("trace-42", b"private-image-data", 200), ("invalid id", b"fail", 503)],
+)
+def test_inference_logs_across_services(
+    gateway_config: GatewayConfig,
+    worker_config: WorkerConfig,
+    caplog: pytest.LogCaptureFixture,
+    request: pytest.FixtureRequest,
+    supplied: str,
+    payload: bytes,
+    status: int,
+) -> None:
+    """Follow one image through both HTTP applications using their shared ID.
+
+    Parameters
+    ----------
+    gateway_config
+        Gateway routing helmet version 3 to the OM worker.
+    worker_config
+        Manifest for the simulated device.
+    caplog
+        Captured application log records.
+    request
+        Removes the test's Loguru sink after each case.
+    supplied
+        Caller ID to preserve or replace.
+    payload
+        Image bytes that produce a normal result or a simulated device fault.
+    status
+        Expected HTTP status from both services.
+    """
+    artifact = worker_config.models.pop("a")
+    artifact.version = "3"
+    artifact.residency = "resident"
+    worker_config.models["helmet"] = artifact
+    sink = logger.add(caplog.handler, level="INFO", format="{message}", diagnose=False)
+    request.addfinalizer(partial(logger.remove, sink))
+    with TestClient(create_worker_app(worker_config, FakeBackend)) as worker:
+
+        def forward(request: httpx.Request) -> httpx.Response:
+            """Relay the gateway request to the device's in-process HTTP client.
+
+            Parameters
+            ----------
+            request
+                Outbound gateway request including correlation headers.
+
+            Returns
+            -------
+            httpx.Response
+                Worker response as received by the gateway.
+            """
+            result = worker.post(
+                request.url.path, content=request.content, headers=request.headers
+            )
+            return httpx.Response(
+                result.status_code, content=result.content, headers=result.headers
+            )
+
+        with TestClient(
+            create_app(gateway_config, transport=httpx.MockTransport(forward))
+        ) as gateway:
+            response = gateway.post(
+                "/v1/vision/helmet/infer",
+                content=payload,
+                headers={"Content-Type": "image/jpeg", "X-Request-ID": supplied},
+            )
+    assert response.status_code == status
+    request_id = response.headers["X-Request-ID"]
+    if supplied == "trace-42":
+        assert request_id == supplied
+    else:
+        assert len(bytes.fromhex(request_id)) == 16
+    assert caplog.text.count(f"Inference request_id={request_id} ") == 2
+    assert f"worker=om status={status}" in caplog.text
+    if status == 503:
+        assert f"Inference failed for helmet@3 request_id={request_id}" in caplog.text
+    assert "private-image-data" not in caplog.text
 
 
 @pytest.mark.parametrize("budget", ["gateway", "model", "worker"])

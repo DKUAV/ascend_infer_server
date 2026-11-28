@@ -7,9 +7,10 @@ from contextlib import asynccontextmanager
 from time import monotonic
 from typing import cast
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
+from inference_server.request_logging import InferenceRoute
 from inference_server.worker.contracts import (
     Backend,
     Residency,
@@ -76,7 +77,9 @@ def create_worker_app(
         await _submit(request, "", apply, model_name=name)
         return {"residency": desired.residency}
 
-    @app.post(
+    inference = APIRouter(route_class=InferenceRoute)
+
+    @inference.post(
         "/internal/models/{name}/versions/{version}/infer", response_class=Response
     )
     async def infer(name: str, version: str, request: Request) -> Response:
@@ -99,7 +102,13 @@ def create_worker_app(
                 def predict() -> Response:
                     """Call the model on the device thread and encode its native response."""
                     wait_ms = (monotonic() - queued) * 1000
-                    result = worker.predict(name, version, image, deadline)
+                    result = worker.predict(
+                        name,
+                        version,
+                        image,
+                        deadline,
+                        request_id=request.state.request_id,
+                    )
                     return Response(
                         result.body,
                         headers={
@@ -112,6 +121,7 @@ def create_worker_app(
         except TimeoutError as error:
             raise HTTPException(504, "Request deadline exceeded") from error
 
+    app.include_router(inference)
     return app
 
 

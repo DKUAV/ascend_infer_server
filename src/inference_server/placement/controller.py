@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import logging
 import sqlite3
 from collections import deque
 from dataclasses import dataclass, field
@@ -15,6 +14,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from inference_server.api.config import GatewayConfig, Runtime
+from inference_server.logger import logger
 from inference_server.placement.planner import (
     Change,
     Plan,
@@ -123,7 +123,6 @@ class Controller:
         )
         self.deployment = sha256(deployment.encode()).hexdigest()
         self.store = PlanStore(config.service.state_db)
-        self.logger = logging.getLogger(__name__)
         self.plan = config.placement
         self.revision = 0
         self.states: dict[str, WorkerState] = {}
@@ -146,7 +145,7 @@ class Controller:
             previous = self.store.latest(self.deployment)
         except (ValueError, sqlite3.Error):
             previous = None
-            self.logger.exception("Could not load the most recent placement")
+            logger.exception("Could not load the most recent placement")
         if previous is not None:
             self.retiring.update(
                 (name, placement.version, worker)
@@ -171,8 +170,8 @@ class Controller:
                             )
                             return
             except (ValueError, sqlite3.Error):
-                self.logger.exception("Could not restore the best placement")
-            self.logger.warning("Starting from the initial placement")
+                logger.exception("Could not restore the best placement")
+            logger.warning("Starting from the initial placement")
         if not fits(initial, self.profiles, self.inventory):
             raise ValueError(
                 "Initial plan exceeds the model or worker resource profile"
@@ -202,7 +201,7 @@ class Controller:
                 if monotonic() - self.window_started >= interval:
                     await self.evaluate()
             except (ValueError, sqlite3.Error):
-                self.logger.exception("Placement iteration failed")
+                logger.exception("Placement iteration failed")
 
     def acquire(self, name: str) -> Key | None:
         """Lease one route for an admitted inference request."""
@@ -321,6 +320,14 @@ class Controller:
                 if not await self._set(key, new.residency):
                     return False
             await self._activate(changed, change.reason)
+            logger.info(
+                "Placement changed model={} version={} workers={} residency={} reason={}",
+                change.model,
+                new.version,
+                ",".join(new.workers),
+                new.residency,
+                change.reason,
+            )
             self.changed_model = change.model
             return True
         finally:
@@ -455,8 +462,8 @@ class Controller:
         )
         self.previous_change = change
         if change is not None and self.sustained >= 2:
-            self.logger.info(
-                "Proposed placement change for %s: %s", change.model, change.reason
+            logger.info(
+                "Proposed placement change for {}: {}", change.model, change.reason
             )
             if self.config.service.auto_schedule and await self.apply(change):
                 self.cooldown[change.model] = (
@@ -474,8 +481,8 @@ class Controller:
         except asyncio.CancelledError:
             try:
                 revision = await write
-            except Exception:
-                self.logger.exception("Placement write failed during shutdown")
+            except Exception:  # noqa: BLE001 - Log the write failure and propagate cancellation.
+                logger.exception("Placement write failed during shutdown")
             else:
                 self._publish(plan, revision)
             raise
@@ -485,6 +492,9 @@ class Controller:
         """Install the committed in-memory route for new requests."""
         self.revision = revision
         self.plan = plan
+        logger.info(
+            "Activated placement revision={:d} models={:d}", revision, len(plan)
+        )
         self.changed_model = None
         self.observations.clear()
         self.previous = {
@@ -591,8 +601,8 @@ class Controller:
                 )
             response.raise_for_status()
         except (TimeoutError, httpx.HTTPError):
-            self.logger.warning(
-                "Could not set %s@%s on %s to %s", name, version, worker, policy
+            logger.warning(
+                "Could not set {}@{} on {} to {}", name, version, worker, policy
             )
             return False
         reported = await self._status(worker)

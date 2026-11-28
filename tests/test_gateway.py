@@ -289,6 +289,7 @@ def test_worker_timeout_and_disconnect(gateway_config: GatewayConfig) -> None:
         )
     assert unavailable.status_code == 503
     assert timeout.status_code == 504
+    assert unavailable.headers["X-Request-ID"] != timeout.headers["X-Request-ID"]
 
 
 class LoopbackWorker(BaseHTTPRequestHandler):

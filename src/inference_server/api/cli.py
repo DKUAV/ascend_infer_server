@@ -8,6 +8,7 @@ import uvicorn
 
 from inference_server.api.app import create_app
 from inference_server.api.config import load_config
+from inference_server.logger import configure_logging, logger
 
 
 def main() -> None:
@@ -23,6 +24,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Listen address")
     parser.add_argument("--port", type=int, default=8000, help="Listen port")
     args = parser.parse_args()
+    configure_logging("gateway")
 
     try:
         config = load_config(args.config)
@@ -35,4 +37,11 @@ def main() -> None:
             if capacity.image_release is None:
                 capacity.image_release = image_release
 
+    logger.info(
+        "Starting gateway workers={:d} models={:d} startup_plan={} auto_schedule={}",
+        len(config.service.workers),
+        len(config.models),
+        config.service.startup_plan,
+        config.service.auto_schedule,
+    )
     uvicorn.run(create_app(config), host=args.host, port=args.port)

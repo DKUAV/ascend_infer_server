@@ -38,6 +38,7 @@ def test_gateway_uses_compose_image_as_inventory_default(
         "torch-5"
     ].image_release = "registry.example/torch:v1"
     make_app = Mock()
+    monkeypatch.setattr(cli, "configure_logging", Mock())
     monkeypatch.setenv("INFERENCE_WORKER_IMAGE_RELEASE", image)
     monkeypatch.setattr(sys, "argv", ["inference-server", "--config", str(manifest)])
     monkeypatch.setattr(cli, "load_config", Mock(return_value=config))

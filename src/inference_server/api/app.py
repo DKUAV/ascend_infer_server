@@ -7,11 +7,13 @@ from time import monotonic
 from typing import Literal, cast
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ValidationError
 
 from inference_server.api.config import GatewayConfig, VlmConfig
+from inference_server.logger import logger
 from inference_server.placement.controller import Controller
+from inference_server.request_logging import InferenceRoute
 
 type Availability = Literal["ready", "cold", "unavailable"]
 
@@ -144,7 +146,9 @@ def create_app(
             )
         return catalog
 
-    @app.post("/v1/vision/{model_id}/infer", response_class=Response)
+    inference = APIRouter(route_class=InferenceRoute)
+
+    @inference.post("/v1/vision/{model_id}/infer", response_class=Response)
     async def infer(model_id: str, request: Request) -> Response:
         """Send a raw image to the worker assigned to the model release.
 
@@ -204,6 +208,8 @@ def create_app(
                 )
             key = admitted
         _, version, worker_name = key
+        request.state.model_version = version
+        request.state.target_worker = worker_name
         base = str(config.service.workers[worker_name]).rstrip("/")
         endpoint = f"{base}/internal/models/{model_id}/versions/{version}/infer"
         remaining = deadline - monotonic()
@@ -213,11 +219,20 @@ def create_app(
             if remaining <= 0:
                 raise TimeoutError("Request deadline exceeded")
             async with asyncio.timeout(remaining):
+                logger.debug(
+                    "Forwarding request_id={} model={} version={} worker={} revision={}",
+                    request.state.request_id,
+                    model_id,
+                    version,
+                    worker_name,
+                    revision,
+                )
                 upstream = await client.post(
                     endpoint,
                     content=image,
                     headers={
                         "Content-Type": content_type,
+                        "X-Request-ID": request.state.request_id,
                         "X-Inference-Timeout-Ms": str(max(1, round(remaining * 1000))),
                     },
                 )
@@ -252,6 +267,7 @@ def create_app(
             content=upstream.content, status_code=upstream.status_code, headers=headers
         )
 
+    app.include_router(inference)
     return app
 
 

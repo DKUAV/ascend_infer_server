@@ -6,6 +6,7 @@ from pathlib import Path
 
 import yaml
 
+from inference_server.logger import configure_logging
 from inference_server.worker.contracts import WorkerConfig
 from inference_server.worker.supervisor import supervise
 
@@ -17,6 +18,7 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8001)
     args = parser.parse_args()
+    configure_logging("supervisor")
     try:
         config = WorkerConfig.model_validate(
             yaml.safe_load(args.config.read_text(encoding="utf-8"))

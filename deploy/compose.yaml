@@ -1,3 +1,9 @@
+x-app-logging: &app-logging
+  INFERENCE_LOG_DIR: /state/logs
+  INFERENCE_CONSOLE_LOG_LEVEL: ${INFERENCE_CONSOLE_LOG_LEVEL:-INFO}
+  INFERENCE_CONSOLE_LOG_FORMAT: ${INFERENCE_CONSOLE_LOG_FORMAT:-minimal}
+  INFERENCE_FILE_LOG_LEVEL: ${INFERENCE_FILE_LOG_LEVEL:-DEBUG}
+
 x-worker: &worker
   image: &worker-image ${WORKER_IMAGE:?Set WORKER_IMAGE to the selected Worker image reference}
   platform: linux/arm64
@@ -5,6 +11,7 @@ x-worker: &worker
   restart: unless-stopped
   networks: [worker-link]
   environment: &worker-env
+    <<: *app-logging
     SSH_MODE: disabled
     PYTHONPATH: /adapters
     INFERENCE_WORKER_IMAGE_RELEASE: *worker-image
@@ -37,6 +44,7 @@ services:
     restart: unless-stopped
     networks: [default, worker-link]
     environment:
+      <<: *app-logging
       INFERENCE_WORKER_IMAGE_RELEASE: *worker-image
     volumes:
       - *config-mount
