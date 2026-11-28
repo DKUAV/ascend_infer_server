@@ -1,5 +1,5 @@
 x-worker: &worker
-  image: ${WORKER_IMAGE:-ghcr.io/dkuav/ascend_infer_server-worker:main}
+  image: ${WORKER_IMAGE:?Set WORKER_IMAGE to the selected Worker image reference}
   platform: linux/arm64
   runtime: ascend
   restart: unless-stopped
@@ -31,7 +31,7 @@ services:
     depends_on: [api, vlm]
 
   api:
-    image: ${API_IMAGE:-ghcr.io/dkuav/ascend_infer_server:main}
+    image: ${API_IMAGE:?Set API_IMAGE to the selected gateway image reference}
     platform: linux/arm64
     restart: unless-stopped
     networks: [default, worker-link]
